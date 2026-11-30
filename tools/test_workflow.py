@@ -11028,6 +11028,144 @@ class WorkflowTestSuite(unittest.TestCase):
                 self.assertIn("reuse existing", plan_skill.lower())
                 spec_skill = (SKILLS_DIR / "team-spec" / "SKILL.md").read_text(encoding="utf-8")
                 self.assertIn("user_story", spec_skill)
+
+                # 11. PR #31 Round 1 review regressions (I-1, I-2, P-1, N-1)
+                # [I-1] Multi-role assignee ranking (accountId > email > name-only) + explicit live warning on name-only member
+                class _DummyLiveClient:
+                    is_live = True
+
+                    def resolve_account_id_by_email(self, email, exact_only=False):
+                        return "acc-email-resolved" if email == "alice@team.io" else ""
+
+                multi_role_cfg = {
+                    "roles": {
+                        "pm": {"name": "Alice Chen", "email": "", "jira_account_id": ""},
+                        "tech_lead": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": ""},
+                        "developer": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": "acc-alice"},
+                    }
+                }
+                acct_ranked, warn_ranked = mod._resolve_epic_story_assignee(multi_role_cfg, _DummyLiveClient(), "Alice Chen")
+                self.assertEqual(acct_ranked, "acc-alice")
+                self.assertEqual(warn_ranked, "")
+
+                email_over_name_cfg = {
+                    "roles": {
+                        "pm": {"name": "Alice Chen", "email": "", "jira_account_id": ""},
+                        "developer": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": ""},
+                    }
+                }
+                acct_em, warn_em = mod._resolve_epic_story_assignee(email_over_name_cfg, _DummyLiveClient(), "Alice Chen")
+                self.assertEqual(acct_em, "acc-email-resolved")
+                self.assertEqual(warn_em, "")
+
+                name_only_cfg = {
+                    "roles": {
+                        "pm": {"name": "Bob Lin", "email": "", "jira_account_id": ""},
+                    }
+                }
+                acct_no, warn_no = mod._resolve_epic_story_assignee(name_only_cfg, _DummyLiveClient(), "Bob Lin")
+                self.assertEqual(acct_no, "")
+                self.assertIn("Bob Lin", warn_no)
+                self.assertIn("jira_account_id", warn_no)
+
+                # Live CLI verification of name-only configured assignee emitting explicit non-fatal warning
+                cfg_name_only = json.loads(cfg_p.read_text(encoding="utf-8"))
+                cfg_name_only["roles"]["qa"] = {"name": "Name Only Member", "email": "", "jira_account_id": ""}
+                cfg_p.write_text(json.dumps(cfg_name_only, indent=2) + "\n", encoding="utf-8")
+                MockJiraHandler.stored_issues["E30-50"] = {
+                    "key": "E30-50",
+                    "fields": {"summary": "Name-Only Assignee Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                no_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-50",
+                    "--stories-json", json.dumps([{"id": "NO1", "title": "Name-Only Assignee Story", "assignee": "Name Only Member"}]),
+                    "--apply",
+                )
+                self.assertEqual(no_res.returncode, 0, no_res.stderr)
+                no_out = json.loads(no_res.stdout)
+                self.assertTrue(no_out["ok"])
+                self.assertTrue(any("Name Only Member" in w and "jira_account_id" in w for w in no_out["metadata_warnings"]))
+
+                # [I-2] Reject unknown keys in user_story dict while preserving {} and valid-keys-all-empty -> None
+                self.assertIsNone(mod._normalize_user_story({}))
+                self.assertIsNone(mod._normalize_user_story({"as_a": "", "i_want": "   ", "so_that": ""}))
+                for bad_us in (
+                    {"as": "Admin", "want": "query logs"},
+                    {"role": "Admin"},
+                    {"as_a": "Admin", "extra_key": "nope"},
+                ):
+                    with self.assertRaises(ValueError):
+                        mod._normalize_user_story(bad_us)
+                    with self.assertRaises(ValueError):
+                        mod._validate_and_plan_epic_stories(json.dumps([{"id": "U1", "title": "Bad US Dict", "user_story": bad_us}]))
+
+                # [N-1] Enforce Jira Cloud 255-char label length limit (255 accepted, 256 rejected)
+                lbl_255 = "a" * 255
+                lbl_256 = "a" * 256
+                self.assertEqual(mod._sanitize_jira_labels([lbl_255]), [lbl_255])
+                with self.assertRaises(ValueError):
+                    mod._sanitize_jira_labels([lbl_256])
+                with self.assertRaises(ValueError):
+                    mod._validate_and_plan_epic_stories(json.dumps([{"id": "L256", "title": "Long Label", "labels": [lbl_256]}]))
+
+                # [P-1] Project key containing "BUG" (DEBUG) with Story-to-Story Blocks link must NOT import Story as Bug
+                with tempfile.TemporaryDirectory() as tmp_dbg:
+                    root_dbg = Path(tmp_dbg)
+                    self.assertEqual(
+                        run_cli(
+                            root_dbg, "init",
+                            "--project-key", "DEBUG",
+                            "--jira-url", f"http://127.0.0.1:{jira_port}",
+                            "--roles-json", json.dumps(roles),
+                        ).returncode,
+                        0,
+                    )
+                    MockJiraHandler.stored_issues["DEBUG-10"] = {
+                        "key": "DEBUG-10",
+                        "fields": {"summary": "Debug Project Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                    }
+                    dbg_stories = [
+                        {"id": "D1", "title": "Debug Base Story", "acceptance_criteria": ["AC-001:Base works"]},
+                        {"id": "D2", "title": "Debug Dependent Story", "depends_on": ["D1"], "acceptance_criteria": ["AC-001:Dependent works"]},
+                    ]
+                    dbg_app = run_cli(root_dbg, "epic-decompose", "--epic", "DEBUG-10", "--stories-json", json.dumps(dbg_stories), "--apply")
+                    self.assertEqual(dbg_app.returncode, 0, dbg_app.stderr)
+                    dbg_created = json.loads(dbg_app.stdout)["created_stories"]
+                    dk1, dk2 = dbg_created[0]["jira_key"], dbg_created[1]["jira_key"]
+                    self.assertTrue(dk1.startswith("DEBUG-"))
+                    self.assertTrue(dk2.startswith("DEBUG-"))
+
+                    # Also attach one genuine Bug (DEBUG-999, issuetype=Bug) to dk2
+                    MockJiraHandler.stored_issues["DEBUG-999"] = {
+                        "key": "DEBUG-999",
+                        "fields": {
+                            "summary": "Real Bug in DEBUG project",
+                            "issuetype": {"name": "Bug", "subtask": False},
+                            "status": {"name": "To Do"},
+                        },
+                    }
+                    MockJiraHandler.stored_issues[dk2]["fields"].setdefault("issuelinks", []).append({
+                        "type": {"name": "Blocks"},
+                        "inwardIssue": MockJiraHandler.stored_issues["DEBUG-999"],
+                    })
+
+                    # Verify reconcile_story_with_jira (via `pull --key dk2`) keeps ONLY DEBUG-999 in story["bugs"], NOT Story dk1!
+                    pull_dbg = run_cli(root_dbg, "pull", "--key", dk2)
+                    self.assertEqual(pull_dbg.returncode, 0, pull_dbg.stderr)
+                    dk2_disk = json.loads((root_dbg / ".ai-workflow" / "active" / f"{dk2}.json").read_text(encoding="utf-8"))
+                    bug_keys_reconciled = [b["bug_key"] for b in dk2_disk.get("bugs") or []]
+                    self.assertNotIn(dk1, bug_keys_reconciled)
+                    self.assertIn("DEBUG-999", bug_keys_reconciled)
+
+                    # Verify hydrate_story_from_remote (fresh clone without local active JSON or remote snapshot) also excludes Story dk1!
+                    MockJiraHandler.stored_properties.pop(dk2, None)
+                    dbg_cfg = mod.load_team_config(root_dbg)
+                    dbg_client = mod.JiraClient(dbg_cfg, offline=False, repo_root=root_dbg, role="pm")
+                    hydrated_dk2 = mod.hydrate_story_from_remote(dbg_client, root_dbg, dk2, persist=False)
+                    self.assertIsInstance(hydrated_dk2, dict)
+                    bug_keys_hydrated = [b["bug_key"] for b in hydrated_dk2.get("bugs") or []]
+                    self.assertNotIn(dk1, bug_keys_hydrated)
+                    self.assertIn("DEBUG-999", bug_keys_hydrated)
         finally:
             MockJiraHandler.reject_parent_on_create_epics.clear()
             MockJiraHandler.reject_put_fields.clear()

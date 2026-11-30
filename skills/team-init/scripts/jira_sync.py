@@ -880,6 +880,8 @@ def _parse_strict_bool(val, default: bool = False) -> bool:
 
 VALID_RISK_LEVELS = ("low", "medium", "high", "critical")
 _JIRA_CUSTOM_FIELD_RE = re.compile(r"^customfield_\d+$")
+_VALID_USER_STORY_KEYS = frozenset(("as_a", "i_want", "so_that"))
+_JIRA_MAX_LABEL_LEN = 255
 
 
 def _normalize_user_story(raw_val, source_label: str = "user_story"):
@@ -891,6 +893,12 @@ def _normalize_user_story(raw_val, source_label: str = "user_story"):
         lines = [ln.strip() for ln in cleaned_raw.splitlines() if ln.strip()]
         return "\n".join(lines) if lines else None
     if isinstance(raw_val, dict):
+        unknown_keys = sorted(str(k) for k in raw_val.keys() if k not in _VALID_USER_STORY_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"Field '{source_label}' contains unsupported key(s): {', '.join(unknown_keys)}. "
+                f"Allowed keys: as_a, i_want, so_that."
+            )
         out = {}
         for k in ("as_a", "i_want", "so_that"):
             v = raw_val.get(k)
@@ -904,7 +912,7 @@ def _normalize_user_story(raw_val, source_label: str = "user_story"):
 
 
 def _sanitize_jira_labels(raw_labels, source_label: str = "labels") -> list:
-    """Validate and sanitize optional Jira labels (strip control chars, replace spaces with '-', deduplicate, skip blanks)."""
+    """Validate and sanitize optional Jira labels (strip control chars, replace spaces with '-', enforce <=255 chars, deduplicate)."""
     if raw_labels is None:
         return []
     if not isinstance(raw_labels, list):
@@ -920,6 +928,10 @@ def _sanitize_jira_labels(raw_labels, source_label: str = "labels") -> list:
         if not s:
             continue
         s = re.sub(r"\s+", "-", s)
+        if len(s) > _JIRA_MAX_LABEL_LEN:
+            raise ValueError(
+                f"Field '{source_label}' contains a label exceeding Jira's {_JIRA_MAX_LABEL_LEN}-character limit (got {len(s)} chars)."
+            )
         if s and s not in seen:
             seen.add(s)
             cleaned.append(s)
@@ -5428,7 +5440,8 @@ def reconcile_story_with_jira(
             continue
         l_fields = linked.get("fields") or {}
         l_type = str(((l_fields.get("issuetype") or {}).get("name")) or "").strip().lower()
-        if l_type not in ("bug", "缺陷", configured_bug_type) and "BUG" not in b_key:
+        is_bug = (l_type in ("bug", "缺陷", configured_bug_type)) or ("bug" in l_type) or (not l_type and "BUG" in b_key.upper())
+        if not is_bug:
             continue
         b_st_raw = str(((l_fields.get("status") or {}).get("name")) or "").strip()
         b_is_done = _is_jira_status_done(b_st_raw, config)
@@ -5745,12 +5758,19 @@ def hydrate_story_from_remote(client: JiraClient, repo_root: Path, jira_key: str
                     "completed_at": now_iso() if is_done else None,
                 })
 
+            configured_bug_type = ((client.config.get("issue_type_mapping") or {}).get("bug") or "bug").strip().lower()
             bugs = []
             for idx, link in enumerate(fields.get("issuelinks") or [], start=1):
+                if not isinstance(link, dict):
+                    continue
                 linked = link.get("inwardIssue") or link.get("outwardIssue") or {}
+                if not isinstance(linked, dict):
+                    continue
                 l_fields = linked.get("fields") or {}
-                l_type = ((l_fields.get("issuetype") or {}).get("name") or "").lower()
-                if l_type in ("bug", "缺陷") or "BUG" in (linked.get("key") or ""):
+                l_type = str(((l_fields.get("issuetype") or {}).get("name")) or "").strip().lower()
+                linked_key_upper = str(linked.get("key") or "").strip().upper()
+                is_bug = (l_type in ("bug", "缺陷", configured_bug_type)) or ("bug" in l_type) or (not l_type and "BUG" in linked_key_upper)
+                if is_bug:
                     b_key = linked.get("key") or f"{clean_key}-BUG-{idx}"
                     b_st_raw = ((l_fields.get("status") or {}).get("name") or "").strip()
                     b_res_raw = _extract_jira_resolution(l_fields)
@@ -7009,28 +7029,33 @@ def _validate_and_plan_epic_stories(raw_stories_arg) -> tuple:
 
 
 def _resolve_epic_story_assignee(config: dict, client, raw_assignee: str) -> tuple:
-    """Resolve an optional epic-decompose assignee to a Jira accountId (config members first, then exact email lookup)."""
+    """Resolve an optional epic-decompose assignee to a Jira accountId (ranked config members first, then exact email lookup)."""
     raw = _clean_single_line_text(raw_assignee)
     if not raw:
         return "", ""
-    _, matched_member = find_member_across_roles(config, account_id=raw, email=raw)
-    if not matched_member:
-        target_lower = raw.lower()
-        for rk in (config.get("roles") or {}):
-            for m in resolve_role_members(config, rk):
-                if not _is_member_claimed(rk, m):
-                    continue
-                if (m.get("name") or "").strip().lower() == target_lower:
-                    matched_member = dict(m)
-                    break
-            if matched_member:
-                break
-    if matched_member:
+    target_lower = raw.lower()
+    candidates = []
+    for rk in (config.get("roles") or {}):
+        for m in resolve_role_members(config, rk):
+            if not _is_member_claimed(rk, m):
+                continue
+            m_acct = _clean_optional_text(m.get("jira_account_id"))
+            m_email = _clean_optional_text(m.get("email"))
+            m_name = _clean_optional_text(m.get("name"))
+            if (m_acct and m_acct == raw) or (m_email and m_email.lower() == target_lower) or (m_name and m_name.lower() == target_lower):
+                rank = 0 if m_acct else (1 if m_email else 2)
+                candidates.append((rank, dict(m)))
+
+    if candidates:
+        candidates.sort(key=lambda pair: pair[0])
+        matched_member = candidates[0][1]
         acct_id = _clean_optional_text(matched_member.get("jira_account_id"))
         if acct_id:
             return acct_id, ""
         member_email = _clean_optional_text(matched_member.get("email"))
-        if member_email and client.is_live:
+        if member_email:
+            if not client.is_live:
+                return "", ""
             try:
                 resolved = client.resolve_account_id_by_email(member_email, exact_only=True)
                 if resolved:
@@ -7038,6 +7063,8 @@ def _resolve_epic_story_assignee(config: dict, client, raw_assignee: str) -> tup
                 return "", f"Could not resolve exact Jira accountId for configured assignee '{raw}'; Story left unassigned."
             except Exception as exc:
                 return "", f"Failed to look up Jira user for assignee '{raw}' ({_sanitize_jira_error_summary(exc)}); Story left unassigned."
+        if client.is_live:
+            return "", f"Configured assignee '{raw}' in team-config.json has neither 'jira_account_id' nor 'email'; Story left unassigned."
         return "", ""
     if not client.is_live:
         return "", ""
