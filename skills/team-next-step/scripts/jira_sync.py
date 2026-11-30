@@ -169,6 +169,8 @@ DEFAULT_TEAM_CONFIG = {
     "project_key": "PROJ",
     "jira_board_id": "",
     "epic_link_field": "",
+    "story_points_field": "",
+    "dependency_link_type": "Blocks",
     "jira_base_url": "",
     "language": "zh-TW",
     "sync_mode": "auto",
@@ -874,6 +876,66 @@ def _parse_strict_bool(val, default: bool = False) -> bool:
             return False
         return default
     return default
+
+
+VALID_RISK_LEVELS = ("low", "medium", "high", "critical")
+_JIRA_CUSTOM_FIELD_RE = re.compile(r"^customfield_\d+$")
+_VALID_USER_STORY_KEYS = frozenset(("as_a", "i_want", "so_that"))
+_JIRA_MAX_LABEL_LEN = 255
+
+
+def _normalize_user_story(raw_val, source_label: str = "user_story"):
+    """Normalize optional user_story (structured dict {as_a, i_want, so_that} or non-empty string). Returns None when empty."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str):
+        cleaned_raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", raw_val.replace("\r\n", "\n").replace("\r", "\n"))
+        lines = [ln.strip() for ln in cleaned_raw.splitlines() if ln.strip()]
+        return "\n".join(lines) if lines else None
+    if isinstance(raw_val, dict):
+        unknown_keys = sorted(str(k) for k in raw_val.keys() if k not in _VALID_USER_STORY_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"Field '{source_label}' contains unsupported key(s): {', '.join(unknown_keys)}. "
+                f"Allowed keys: as_a, i_want, so_that."
+            )
+        out = {}
+        for k in ("as_a", "i_want", "so_that"):
+            v = raw_val.get(k)
+            if v is not None and not isinstance(v, str):
+                raise ValueError(f"Field '{source_label}.{k}' must be a string.")
+            out[k] = _clean_single_line_text(v) if isinstance(v, str) else ""
+        if not any(out.values()):
+            return None
+        return out
+    raise ValueError(f"Field '{source_label}' must be a string or an object with as_a/i_want/so_that.")
+
+
+def _sanitize_jira_labels(raw_labels, source_label: str = "labels") -> list:
+    """Validate and sanitize optional Jira labels (strip control chars, replace spaces with '-', enforce <=255 chars, deduplicate)."""
+    if raw_labels is None:
+        return []
+    if not isinstance(raw_labels, list):
+        raise ValueError(f"Field '{source_label}' must be a list of strings.")
+    cleaned = []
+    seen = set()
+    for entry in raw_labels:
+        if entry is None:
+            continue
+        if not isinstance(entry, str):
+            raise ValueError(f"Field '{source_label}' must contain only strings.")
+        s = re.sub(r"[\x00-\x1f\x7f]+", " ", entry).strip()
+        if not s:
+            continue
+        s = re.sub(r"\s+", "-", s)
+        if len(s) > _JIRA_MAX_LABEL_LEN:
+            raise ValueError(
+                f"Field '{source_label}' contains a label exceeding Jira's {_JIRA_MAX_LABEL_LEN}-character limit (got {len(s)} chars)."
+            )
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    return cleaned
 
 
 _GIT_REF_ALLOWLIST_RE = re.compile(r"^[A-Za-z0-9._/+@-]+$")
@@ -2124,6 +2186,10 @@ def load_team_config(repo_root: Path) -> dict:
         merged["commit_message_pattern"] = "" if raw_pat is None else raw_pat
         raw_elf = merged.get("epic_link_field")
         merged["epic_link_field"] = raw_elf.strip() if isinstance(raw_elf, str) else ""
+        raw_spf = merged.get("story_points_field")
+        merged["story_points_field"] = _clean_single_line_text(raw_spf) if isinstance(raw_spf, str) else ""
+        raw_dlt = merged.get("dependency_link_type")
+        merged["dependency_link_type"] = (_clean_single_line_text(raw_dlt) if isinstance(raw_dlt, str) else "") or "Blocks"
         merged["roles"] = {**DEFAULT_TEAM_CONFIG["roles"], **data.get("roles", {})}
         raw_sm = data.get("status_mapping") if isinstance(data.get("status_mapping"), dict) else {}
         sanitized_sm = {}
@@ -2937,7 +3003,7 @@ class JiraClient:
             }
         return {"mode": "live", "verified": True}
 
-    def resolve_account_id_by_email(self, email: str) -> str:
+    def resolve_account_id_by_email(self, email: str, exact_only: bool = False) -> str:
         """Query Jira REST API v3 user search to resolve accountId from email."""
         if not self.is_live or not email or not email.strip():
             return ""
@@ -2948,6 +3014,8 @@ class JiraClient:
             for item in res:
                 if isinstance(item, dict) and (item.get("emailAddress") or "").strip().lower() == target:
                     return str(item.get("accountId") or "").strip()
+            if exact_only:
+                return ""
             first = res[0]
             if isinstance(first, dict):
                 return str(first.get("accountId") or "").strip()
@@ -3672,15 +3740,56 @@ class JiraClient:
             path += f"?fields={urllib.parse.quote(fields, safe=',')}"
         return self._request("GET", path)
 
-    def update_issue_description(self, issue_key: str, description_adf: dict) -> dict:
+    def update_issue_description(self, issue_key: str, description_adf) -> dict:
+        if not self.is_live:
+            return {"mode": "offline", "issue_key": issue_key, "updated": False}
+        adf_payload = self.text_to_adf(description_adf) if isinstance(description_adf, str) else description_adf
+        self._request(
+            "PUT",
+            f"/rest/api/3/issue/{urllib.parse.quote(issue_key, safe='')}",
+            {"fields": {"description": adf_payload}},
+        )
+        return {"mode": "live", "issue_key": issue_key, "updated": True}
+
+    def update_issue_fields(self, issue_key: str, fields: dict) -> dict:
+        """Update specific Jira issue fields via PUT /rest/api/3/issue/{key}."""
+        if not isinstance(fields, dict) or not fields:
+            return {"mode": "offline" if not self.is_live else "live", "issue_key": issue_key, "updated": False}
         if not self.is_live:
             return {"mode": "offline", "issue_key": issue_key, "updated": False}
         self._request(
             "PUT",
             f"/rest/api/3/issue/{urllib.parse.quote(issue_key, safe='')}",
-            {"fields": {"description": description_adf}},
+            {"fields": fields},
         )
         return {"mode": "live", "issue_key": issue_key, "updated": True}
+
+    def create_issue_link(self, inward_key: str, outward_key: str, link_type: str = "Blocks") -> dict:
+        """Create a Jira issue link (inwardIssue = blocker, outwardIssue = blocked) via POST /rest/api/3/issueLink."""
+        clean_inward = validate_jira_key(inward_key)
+        clean_outward = validate_jira_key(outward_key)
+        clean_type = _clean_single_line_text(link_type) or "Blocks"
+        if not self.is_live:
+            return {
+                "mode": "offline",
+                "created": False,
+                "inward_key": clean_inward,
+                "outward_key": clean_outward,
+                "link_type": clean_type,
+            }
+        link_payload = {
+            "type": {"name": clean_type},
+            "inwardIssue": {"key": clean_inward},
+            "outwardIssue": {"key": clean_outward},
+        }
+        self._request("POST", "/rest/api/3/issueLink", link_payload)
+        return {
+            "mode": "live",
+            "created": True,
+            "inward_key": clean_inward,
+            "outward_key": clean_outward,
+            "link_type": clean_type,
+        }
 
     def sync_state_snapshot(self, jira_key: str, story: dict) -> None:
         if not self.is_live:
@@ -5331,7 +5440,8 @@ def reconcile_story_with_jira(
             continue
         l_fields = linked.get("fields") or {}
         l_type = str(((l_fields.get("issuetype") or {}).get("name")) or "").strip().lower()
-        if l_type not in ("bug", "缺陷", configured_bug_type) and "BUG" not in b_key:
+        is_bug = (l_type in ("bug", "缺陷", configured_bug_type)) or ("bug" in l_type) or (not l_type and "BUG" in b_key.upper())
+        if not is_bug:
             continue
         b_st_raw = str(((l_fields.get("status") or {}).get("name")) or "").strip()
         b_is_done = _is_jira_status_done(b_st_raw, config)
@@ -5648,12 +5758,19 @@ def hydrate_story_from_remote(client: JiraClient, repo_root: Path, jira_key: str
                     "completed_at": now_iso() if is_done else None,
                 })
 
+            configured_bug_type = ((client.config.get("issue_type_mapping") or {}).get("bug") or "bug").strip().lower()
             bugs = []
             for idx, link in enumerate(fields.get("issuelinks") or [], start=1):
+                if not isinstance(link, dict):
+                    continue
                 linked = link.get("inwardIssue") or link.get("outwardIssue") or {}
+                if not isinstance(linked, dict):
+                    continue
                 l_fields = linked.get("fields") or {}
-                l_type = ((l_fields.get("issuetype") or {}).get("name") or "").lower()
-                if l_type in ("bug", "缺陷") or "BUG" in (linked.get("key") or ""):
+                l_type = str(((l_fields.get("issuetype") or {}).get("name")) or "").strip().lower()
+                linked_key_upper = str(linked.get("key") or "").strip().upper()
+                is_bug = (l_type in ("bug", "缺陷", configured_bug_type)) or ("bug" in l_type) or (not l_type and "BUG" in linked_key_upper)
+                if is_bug:
                     b_key = linked.get("key") or f"{clean_key}-BUG-{idx}"
                     b_st_raw = ((l_fields.get("status") or {}).get("name") or "").strip()
                     b_res_raw = _extract_jira_resolution(l_fields)
@@ -6735,16 +6852,60 @@ def _validate_and_plan_epic_stories(raw_stories_arg) -> tuple:
         shared_contracts = []
         if raw_sc is not None:
             if isinstance(raw_sc, str):
-                sc_clean = _clean_optional_text(raw_sc)
+                sc_clean = _clean_single_line_text(raw_sc)
                 if sc_clean:
                     shared_contracts.append(sc_clean)
             elif isinstance(raw_sc, list):
                 for x in raw_sc:
-                    sc_clean = _clean_optional_text(x)
-                    if sc_clean:
+                    if x is None:
+                        continue
+                    if not isinstance(x, str):
+                        raise ValueError(f"Story '{sid}' contains a non-string entry in 'shared_contracts'.")
+                    sc_clean = _clean_single_line_text(x)
+                    if sc_clean and sc_clean not in shared_contracts:
                         shared_contracts.append(sc_clean)
             else:
                 raise ValueError(f"Story '{sid}' field 'shared_contracts' must be a list or string.")
+
+        raw_cs = item.get("change_surface")
+        if raw_cs is not None and not isinstance(raw_cs, dict):
+            raise ValueError(f"Story '{sid}' field 'change_surface' must be a JSON object.")
+        cs_dict = raw_cs if isinstance(raw_cs, dict) else {}
+        change_surface = {}
+        for sf_key in ("has_ui", "has_api", "has_data"):
+            if sf_key in item and item[sf_key] is not None:
+                raw_sf_val = item[sf_key]
+            elif sf_key in cs_dict and cs_dict[sf_key] is not None:
+                raw_sf_val = cs_dict[sf_key]
+            else:
+                raw_sf_val = False
+            change_surface[sf_key] = _parse_strict_bool(raw_sf_val, default=False)
+
+        raw_risk = item.get("risk_level")
+        if isinstance(raw_risk, str):
+            clean_risk = raw_risk.strip().lower()
+            risk_level = clean_risk if clean_risk in VALID_RISK_LEVELS else "medium"
+        else:
+            risk_level = "medium"
+
+        user_story = _normalize_user_story(item.get("user_story"), source_label=f"Story '{sid}' user_story")
+
+        raw_team = item.get("team")
+        if raw_team is not None and not isinstance(raw_team, str):
+            raise ValueError(f"Story '{sid}' field 'team' must be a string.")
+        team = _clean_single_line_text(raw_team) if isinstance(raw_team, str) else ""
+
+        raw_repo = item.get("target_repo")
+        if raw_repo is not None and not isinstance(raw_repo, str):
+            raise ValueError(f"Story '{sid}' field 'target_repo' must be a string.")
+        target_repo = _clean_single_line_text(raw_repo) if isinstance(raw_repo, str) else ""
+
+        raw_assignee = item.get("assignee")
+        if raw_assignee is not None and not isinstance(raw_assignee, str):
+            raise ValueError(f"Story '{sid}' field 'assignee' must be a string.")
+        assignee = _clean_single_line_text(raw_assignee) if isinstance(raw_assignee, str) else ""
+
+        labels = _sanitize_jira_labels(item.get("labels"), source_label=f"Story '{sid}' labels")
 
         priority = _clean_optional_text(item.get("priority"))
         raw_sp = item.get("story_points")
@@ -6774,11 +6935,18 @@ def _validate_and_plan_epic_stories(raw_stories_arg) -> tuple:
             "summary": summary or scope_in,
             "scope_in": scope_in,
             "scope_out": scope_out,
+            "user_story": user_story,
+            "change_surface": change_surface,
+            "risk_level": risk_level,
             "acceptance_criteria": acs,
             "depends_on": deps,
             "shared_contracts": shared_contracts,
             "priority": priority,
             "story_points": story_points,
+            "assignee": assignee,
+            "labels": labels,
+            "team": team,
+            "target_repo": target_repo,
         }
         normalized.append(rec)
         by_id[sid] = rec
@@ -6858,6 +7026,57 @@ def _validate_and_plan_epic_stories(raw_stories_arg) -> tuple:
                 shared_contracts_summary.append(sc)
 
     return normalized, execution_waves, shared_contracts_summary
+
+
+def _resolve_epic_story_assignee(config: dict, client, raw_assignee: str) -> tuple:
+    """Resolve an optional epic-decompose assignee to a Jira accountId (ranked config members first, then exact email lookup)."""
+    raw = _clean_single_line_text(raw_assignee)
+    if not raw:
+        return "", ""
+    target_lower = raw.lower()
+    candidates = []
+    for rk in (config.get("roles") or {}):
+        for m in resolve_role_members(config, rk):
+            if not _is_member_claimed(rk, m):
+                continue
+            m_acct = _clean_optional_text(m.get("jira_account_id"))
+            m_email = _clean_optional_text(m.get("email"))
+            m_name = _clean_optional_text(m.get("name"))
+            if (m_acct and m_acct == raw) or (m_email and m_email.lower() == target_lower) or (m_name and m_name.lower() == target_lower):
+                rank = 0 if m_acct else (1 if m_email else 2)
+                candidates.append((rank, dict(m)))
+
+    if candidates:
+        candidates.sort(key=lambda pair: pair[0])
+        matched_member = candidates[0][1]
+        acct_id = _clean_optional_text(matched_member.get("jira_account_id"))
+        if acct_id:
+            return acct_id, ""
+        member_email = _clean_optional_text(matched_member.get("email"))
+        if member_email:
+            if not client.is_live:
+                return "", ""
+            try:
+                resolved = client.resolve_account_id_by_email(member_email, exact_only=True)
+                if resolved:
+                    return resolved, ""
+                return "", f"Could not resolve exact Jira accountId for configured assignee '{raw}'; Story left unassigned."
+            except Exception as exc:
+                return "", f"Failed to look up Jira user for assignee '{raw}' ({_sanitize_jira_error_summary(exc)}); Story left unassigned."
+        if client.is_live:
+            return "", f"Configured assignee '{raw}' in team-config.json has neither 'jira_account_id' nor 'email'; Story left unassigned."
+        return "", ""
+    if not client.is_live:
+        return "", ""
+    if "@" in raw:
+        try:
+            resolved = client.resolve_account_id_by_email(raw, exact_only=True)
+            if resolved:
+                return resolved, ""
+            return "", f"Could not resolve exact Jira email match for assignee '{raw}'; Story left unassigned."
+        except Exception as exc:
+            return "", f"Failed to look up Jira user for assignee '{raw}' ({_sanitize_jira_error_summary(exc)}); Story left unassigned."
+    return "", f"Assignee '{raw}' was not found in team-config.json and is not an email address; Story left unassigned."
 
 
 def cmd_epic_decompose(args) -> int:
@@ -6981,7 +7200,26 @@ def cmd_epic_decompose(args) -> int:
             })
         stories_to_create.append(spec)
 
+    sp_field = _clean_single_line_text(config.get("story_points_field"))
+    dep_link_type = _clean_single_line_text(config.get("dependency_link_type")) or "Blocks"
+
     if not getattr(args, "apply", False):
+        if any(s.get("story_points") is not None for s in stories_to_create):
+            if not sp_field:
+                warnings.append(
+                    "Some stories specify 'story_points', but 'story_points_field' is unset in "
+                    ".ai-workflow/team-config.json (e.g., 'customfield_10016'); story_points will be stored locally only until configured."
+                )
+            elif not _JIRA_CUSTOM_FIELD_RE.match(sp_field):
+                warnings.append(
+                    f"Configured 'story_points_field' ('{sp_field}') is invalid (expected 'customfield_<digits>'); "
+                    f"story_points will be stored locally only."
+                )
+        planned_issue_links = [
+            {"type": dep_link_type, "inward_id": dep_id, "outward_id": s["id"]}
+            for s in stories_to_create
+            for dep_id in s["depends_on"]
+        ]
         out = {
             "ok": True,
             "action": "epic-decompose",
@@ -6992,11 +7230,13 @@ def cmd_epic_decompose(args) -> int:
             "epic_key": epic_key,
             "epic_summary": epic_summary,
             "issue_type": eff_issue_type,
+            "dependency_link_type": dep_link_type,
             "existing_stories": existing_stories,
             "stories_to_create": stories_to_create,
             "skipped_existing": skipped_existing,
             "duplicate_warnings": duplicate_warnings,
             "execution_waves": execution_waves,
+            "planned_issue_links": planned_issue_links,
             "shared_contracts_summary": shared_contracts_summary,
             "total_to_create": len(stories_to_create),
             "warnings": warnings,
@@ -7012,6 +7252,9 @@ def cmd_epic_decompose(args) -> int:
     skipped_stories = []
     failed_stories = []
     failed_local_ids = set()
+    issue_links_created = []
+    issue_link_warnings = []
+    metadata_warnings = []
     used_offline_keys = {f.stem.upper() for f in (active_dir.glob("*.json") if active_dir.exists() else [])}
     offline_seq = 1
 
@@ -7047,8 +7290,6 @@ def cmd_epic_decompose(args) -> int:
             design_parts = [spec["summary"] or f"Decomposed from Epic {epic_key} ({sid}, Wave {wave_num})."]
             if depends_on_keys:
                 design_parts.append(f"Depends on Stories: {', '.join(depends_on_keys)}")
-            if spec["shared_contracts"]:
-                design_parts.append(f"Shared Contracts: {'; '.join(spec['shared_contracts'])}")
 
             story_obj = {
                 "jira_key": f"{epic_key}:{sid}",
@@ -7057,8 +7298,8 @@ def cmd_epic_decompose(args) -> int:
                 "title": spec["title"],
                 "scope_in": spec["scope_in"],
                 "scope_out": spec["scope_out"],
-                "change_surface": {"has_ui": False, "has_api": False, "has_data": False},
-                "risk_level": "medium",
+                "change_surface": dict(spec["change_surface"]),
+                "risk_level": spec["risk_level"],
                 "acceptance_criteria": spec["acceptance_criteria"],
                 "design": {"summary": "\n".join(design_parts)},
                 "spec_status": "draft",
@@ -7070,10 +7311,27 @@ def cmd_epic_decompose(args) -> int:
                 "tasks": [],
                 "bugs": [],
             }
+            if spec.get("user_story") is not None:
+                story_obj["user_story"] = (
+                    dict(spec["user_story"]) if isinstance(spec["user_story"], dict) else spec["user_story"]
+                )
+            if spec["team"]:
+                story_obj["team"] = spec["team"]
+            if spec["target_repo"]:
+                story_obj["target_repo"] = spec["target_repo"]
             if spec["priority"]:
                 story_obj["priority"] = spec["priority"]
             if spec["story_points"] is not None:
                 story_obj["story_points"] = spec["story_points"]
+            if spec["assignee"]:
+                story_obj["assignee"] = spec["assignee"]
+            if spec["labels"]:
+                story_obj["labels"] = list(spec["labels"])
+
+            story_metadata_warnings = []
+            story_links_created = []
+            story_link_warnings = []
+            resolved_assignee_acct = ""
 
             try:
                 if client.is_live:
@@ -7089,6 +7347,107 @@ def cmd_epic_decompose(args) -> int:
                     epic_link_mode = create_res.get("epic_link_mode") or "parent"
                     if create_res.get("warning"):
                         warnings.append(create_res["warning"])
+
+                    story_obj["jira_key"] = new_key
+                    final_desc_md = format_story_description(story_obj, config)
+                    effective_desc_md = desc_md
+                    if final_desc_md != desc_md:
+                        try:
+                            client.update_issue_description(new_key, final_desc_md)
+                            effective_desc_md = final_desc_md
+                        except Exception as desc_exc:
+                            w_msg = (
+                                f"Created Story {new_key}, but failed to refresh Jira Description with real key "
+                                f"({_sanitize_jira_error_summary(desc_exc)}); local state still uses real key {new_key}."
+                            )
+                            warnings.append(w_msg)
+                            metadata_warnings.append(w_msg)
+                            story_metadata_warnings.append(w_msg)
+                    else:
+                        effective_desc_md = final_desc_md
+
+                    # Post-create optional metadata updates (independent non-fatal error handling so Epic link is never masked)
+                    if spec["assignee"]:
+                        acct_id, assign_lookup_warn = _resolve_epic_story_assignee(config, client, spec["assignee"])
+                        if assign_lookup_warn:
+                            warnings.append(assign_lookup_warn)
+                            metadata_warnings.append(assign_lookup_warn)
+                            story_metadata_warnings.append(assign_lookup_warn)
+                        elif acct_id:
+                            assign_res = safe_assign_issue(client, new_key, acct_id)
+                            if assign_res.get("warning"):
+                                err_sum = _sanitize_jira_error_summary(RuntimeError(assign_res["warning"]))
+                                w_msg = f"Created Story {new_key}, but failed to assign Jira assignee ({err_sum}); Story left unassigned."
+                                warnings.append(w_msg)
+                                metadata_warnings.append(w_msg)
+                                story_metadata_warnings.append(w_msg)
+                            elif assign_res.get("assigned_to"):
+                                resolved_assignee_acct = acct_id
+                                story_obj["assignee_account_id"] = acct_id
+
+                    if spec["labels"]:
+                        try:
+                            client.update_issue_fields(new_key, {"labels": list(spec["labels"])})
+                        except Exception as lbl_exc:
+                            w_msg = (
+                                f"Created Story {new_key}, but Jira rejected labels update "
+                                f"({_sanitize_jira_error_summary(lbl_exc)}); labels saved locally only."
+                            )
+                            warnings.append(w_msg)
+                            metadata_warnings.append(w_msg)
+                            story_metadata_warnings.append(w_msg)
+
+                    if spec["story_points"] is not None:
+                        if not sp_field:
+                            w_msg = (
+                                f"Story {new_key} has story_points={spec['story_points']}, stored locally only because "
+                                f"'story_points_field' is unset in .ai-workflow/team-config.json (e.g., 'customfield_10016')."
+                            )
+                            warnings.append(w_msg)
+                            metadata_warnings.append(w_msg)
+                            story_metadata_warnings.append(w_msg)
+                        elif not _JIRA_CUSTOM_FIELD_RE.match(sp_field):
+                            w_msg = (
+                                f"Story {new_key} has story_points={spec['story_points']}, skipped Jira update because "
+                                f"'story_points_field' ('{sp_field}') is invalid (expected 'customfield_<digits>')."
+                            )
+                            warnings.append(w_msg)
+                            metadata_warnings.append(w_msg)
+                            story_metadata_warnings.append(w_msg)
+                        else:
+                            try:
+                                client.update_issue_fields(new_key, {sp_field: spec["story_points"]})
+                            except Exception as sp_exc:
+                                w_msg = (
+                                    f"Created Story {new_key}, but Jira rejected story_points update on '{sp_field}' "
+                                    f"({_sanitize_jira_error_summary(sp_exc)}); story_points saved locally only."
+                                )
+                                warnings.append(w_msg)
+                                metadata_warnings.append(w_msg)
+                                story_metadata_warnings.append(w_msg)
+
+                    for upstream_key in depends_on_keys:
+                        try:
+                            link_res = client.create_issue_link(
+                                inward_key=upstream_key,
+                                outward_key=new_key,
+                                link_type=dep_link_type,
+                            )
+                            link_rec = {
+                                "type": link_res.get("link_type") or dep_link_type,
+                                "inward_key": upstream_key,
+                                "outward_key": new_key,
+                            }
+                            story_links_created.append(link_rec)
+                            issue_links_created.append(link_rec)
+                        except Exception as link_exc:
+                            lw = (
+                                f"Created Story {new_key}, but failed to create Jira '{dep_link_type}' link "
+                                f"{upstream_key} -> {new_key} ({_sanitize_jira_error_summary(link_exc)})."
+                            )
+                            story_link_warnings.append(lw)
+                            issue_link_warnings.append(lw)
+                            warnings.append(lw)
                 else:
                     while f"{epic_key}-S{offline_seq}" in used_offline_keys:
                         offline_seq += 1
@@ -7096,12 +7455,12 @@ def cmd_epic_decompose(args) -> int:
                     used_offline_keys.add(new_key)
                     offline_seq += 1
                     story_obj["jira_key"] = new_key
-                    desc_md = format_story_description(story_obj, config)
+                    effective_desc_md = format_story_description(story_obj, config)
                     epic_link_mode = "offline"
 
                 story_obj["jira_key"] = new_key
                 story_obj["last_synced_description_hash"] = _compute_description_hash(
-                    _adf_to_plain_text(client.text_to_adf(desc_md)).strip()
+                    _adf_to_plain_text(client.text_to_adf(effective_desc_md)).strip()
                 )
                 saved_path = save_active_story(repo_root, new_key, story_obj, client=client, sync_remote=True)
                 local_to_jira_key[sid] = new_key
@@ -7112,8 +7471,22 @@ def cmd_epic_decompose(args) -> int:
                     "wave": wave_num,
                     "depends_on": list(spec["depends_on"]),
                     "depends_on_keys": depends_on_keys,
+                    "user_story": (
+                        dict(spec["user_story"]) if isinstance(spec["user_story"], dict) else spec["user_story"]
+                    ),
+                    "change_surface": dict(spec["change_surface"]),
+                    "risk_level": spec["risk_level"],
+                    "assignee": spec["assignee"],
+                    "assignee_account_id": resolved_assignee_acct,
+                    "labels": list(spec["labels"]),
+                    "story_points": spec["story_points"],
+                    "team": spec["team"],
+                    "target_repo": spec["target_repo"],
                     "shared_contracts": list(spec["shared_contracts"]),
                     "epic_link_mode": epic_link_mode,
+                    "metadata_warnings": story_metadata_warnings,
+                    "issue_links_created": story_links_created,
+                    "issue_link_warnings": story_link_warnings,
                     "active_file": str(saved_path.relative_to(repo_root)),
                 })
             except Exception as exc:
@@ -7137,9 +7510,13 @@ def cmd_epic_decompose(args) -> int:
         "epic_key": epic_key,
         "epic_summary": epic_summary,
         "issue_type": eff_issue_type,
+        "dependency_link_type": dep_link_type,
         "created_stories": created_stories,
         "skipped_stories": skipped_stories,
         "failed_stories": failed_stories,
+        "issue_links_created": issue_links_created,
+        "issue_link_warnings": issue_link_warnings,
+        "metadata_warnings": metadata_warnings,
         "warnings": warnings,
         "duplicate_warnings": duplicate_warnings,
         "execution_waves": execution_waves,
@@ -9174,8 +9551,64 @@ def format_story_description(story: dict, config: dict = None) -> str:
     zh = is_zh_tw(config)
     lines = [f"# {story.get('jira_key')}: {story.get('title', '')}", ""]
     surface = story.get("change_surface", {})
+
+    try:
+        norm_us = _normalize_user_story(story.get("user_story"))
+    except ValueError:
+        norm_us = None
+
+    team_val = _clean_single_line_text(story.get("team"))
+    repo_val = _clean_single_line_text(story.get("target_repo"))
+    owner_parts = [p for p in (team_val, repo_val) if p]
+    owner_label = " / ".join(owner_parts)
+
+    raw_sc_list = story.get("shared_contracts") or []
+    if isinstance(raw_sc_list, str):
+        raw_sc_list = [raw_sc_list]
+    clean_shared_contracts = []
+    if isinstance(raw_sc_list, list):
+        for sc_item in raw_sc_list:
+            sc_txt = _clean_single_line_text(sc_item) if isinstance(sc_item, str) else _clean_optional_text(sc_item)
+            if sc_txt and sc_txt not in clean_shared_contracts:
+                clean_shared_contracts.append(sc_txt)
+
+    has_us = norm_us is not None
+    sec_num = 0
+    if has_us:
+        sec_num += 1
+        lines.append(f"## {sec_num}. 用戶故事 (User Story)" if zh else f"## {sec_num}. User Story")
+        if isinstance(norm_us, dict):
+            if zh:
+                if norm_us.get("as_a"):
+                    lines.append(f"- **作為 (As a)：** {norm_us['as_a']}")
+                if norm_us.get("i_want"):
+                    lines.append(f"- **我想要 (I want)：** {norm_us['i_want']}")
+                if norm_us.get("so_that"):
+                    lines.append(f"- **以便於 (So that)：** {norm_us['so_that']}")
+            else:
+                if norm_us.get("as_a"):
+                    lines.append(f"- **As a:** {norm_us['as_a']}")
+                if norm_us.get("i_want"):
+                    lines.append(f"- **I want:** {norm_us['i_want']}")
+                if norm_us.get("so_that"):
+                    lines.append(f"- **So that:** {norm_us['so_that']}")
+        else:
+            for us_ln in norm_us.splitlines():
+                if us_ln.strip():
+                    lines.append(us_ln.strip())
+        lines.append("")
+
+    sec_num += 1
+    scope_sec = sec_num
+    sec_num += 1
+    ac_sec = sec_num
+    sec_num += 1
+    design_sec = sec_num
+
     if zh:
-        lines.append("## 1. 範圍界定")
+        lines.append(f"## {scope_sec}. 範圍界定")
+        if owner_label:
+            lines.append(f"- **歸屬團隊／倉庫：** {owner_label}")
         lines.append(f"- **納入範圍 (In-Scope)：** {story.get('scope_in') or '無'}")
         lines.append(f"- **排除範圍 (Out-of-Scope)：** {story.get('scope_out') or '無'}")
         lines.append(
@@ -9185,41 +9618,51 @@ def format_story_description(story: dict, config: dict = None) -> str:
         )
         lines.append("")
 
-        lines.append("## 2. 驗收條件")
+        lines.append(f"## {ac_sec}. 驗收條件")
         for ac in story.get("acceptance_criteria") or []:
             lines.append(f"- **{ac['id']}**: {ac['description']}")
         lines.append("")
 
         design = story.get("design") or {}
-        lines.append("## 3. 技術設計摘要")
+        lines.append(f"## {design_sec}. 技術設計摘要")
         lines.append(design.get("summary") or "依循專案既有架構與共用工程標準規範。")
         lines.append("")
 
         if surface.get("has_ui") and design.get("ui_spec"):
-            lines.append("### 3.1 畫面狀態與文案")
+            lines.append(f"### {design_sec}.1 畫面狀態與文案")
             lines.append(design["ui_spec"])
             lines.append("")
 
         if surface.get("has_api") and design.get("api_spec"):
-            lines.append("### 3.2 跨邊界 API 與介面契約")
+            lines.append(f"### {design_sec}.2 跨邊界 API 與介面契約")
             lines.append(design["api_spec"])
+            lines.append("")
+
+        if clean_shared_contracts:
+            lines.append("### 共用契約 (Shared Contracts)")
+            for sc_txt in clean_shared_contracts:
+                lines.append(f"- {sc_txt}")
             lines.append("")
 
         auto_decisions = story.get("auto_decisions") or []
         if auto_decisions:
-            lines.append("## 4. AI 預設細節清單（抓大放小）")
+            sec_num = (sec_num + 1) if has_us else 4
+            lines.append(f"## {sec_num}. AI 預設細節清單（抓大放小）")
             for item in auto_decisions:
                 lines.append(f"- {item}")
             lines.append("")
 
         material_decisions = story.get("material_decisions") or []
         if material_decisions:
-            lines.append("## 5. 關鍵人工決策記錄")
+            sec_num = (sec_num + 1) if has_us else 5
+            lines.append(f"## {sec_num}. 關鍵人工決策記錄")
             for item in material_decisions:
                 lines.append(f"- {item}")
             lines.append("")
     else:
-        lines.append("## 1. Scope")
+        lines.append(f"## {scope_sec}. Scope")
+        if owner_label:
+            lines.append(f"- **Owner Team / Repo:** {owner_label}")
         lines.append(f"- **In-Scope:** {story.get('scope_in') or 'N/A'}")
         lines.append(f"- **Out-of-Scope:** {story.get('scope_out') or 'N/A'}")
         lines.append(
@@ -9229,36 +9672,44 @@ def format_story_description(story: dict, config: dict = None) -> str:
         )
         lines.append("")
 
-        lines.append("## 2. Acceptance Criteria")
+        lines.append(f"## {ac_sec}. Acceptance Criteria")
         for ac in story.get("acceptance_criteria") or []:
             lines.append(f"- **{ac['id']}**: {ac['description']}")
         lines.append("")
 
         design = story.get("design") or {}
-        lines.append("## 3. Technical Design Summary")
+        lines.append(f"## {design_sec}. Technical Design Summary")
         lines.append(design.get("summary") or "Follow repository architecture and shared engineering standards.")
         lines.append("")
 
         if surface.get("has_ui") and design.get("ui_spec"):
-            lines.append("### 3.1 UI States, Wireframe & Copy")
+            lines.append(f"### {design_sec}.1 UI States, Wireframe & Copy")
             lines.append(design["ui_spec"])
             lines.append("")
 
         if surface.get("has_api") and design.get("api_spec"):
-            lines.append("### 3.2 Cross-Boundary API / Contract")
+            lines.append(f"### {design_sec}.2 Cross-Boundary API / Contract")
             lines.append(design["api_spec"])
+            lines.append("")
+
+        if clean_shared_contracts:
+            lines.append("### Shared Contracts")
+            for sc_txt in clean_shared_contracts:
+                lines.append(f"- {sc_txt}")
             lines.append("")
 
         auto_decisions = story.get("auto_decisions") or []
         if auto_decisions:
-            lines.append("## 4. Auto-Decided Defaults")
+            sec_num = (sec_num + 1) if has_us else 4
+            lines.append(f"## {sec_num}. Auto-Decided Defaults")
             for item in auto_decisions:
                 lines.append(f"- {item}")
             lines.append("")
 
         material_decisions = story.get("material_decisions") or []
         if material_decisions:
-            lines.append("## 5. Confirmed Material Decisions")
+            sec_num = (sec_num + 1) if has_us else 5
+            lines.append(f"## {sec_num}. Confirmed Material Decisions")
             for item in material_decisions:
                 lines.append(f"- {item}")
             lines.append("")
@@ -9694,6 +10145,7 @@ def cmd_sync_story(args) -> int:
         story["approved_by"] = args.approved_by or story.get("approved_by") or pm_person["name"]
         story["approved_at"] = story.get("approved_at") or now_iso()
 
+    orig_jira_key = jira_key
     desc_md = format_story_description(story, config)
     sync_res = client.update_or_create_story(
         jira_key,
@@ -9706,8 +10158,20 @@ def cmd_sync_story(args) -> int:
         jira_key = validate_jira_key(sync_res["jira_key"])
         story["jira_key"] = jira_key
 
+    effective_desc_md = desc_md
+    if client.is_live and sync_res.get("action") == "create-story" and jira_key != orig_jira_key:
+        final_desc_md = format_story_description(story, config)
+        try:
+            client.update_issue_description(jira_key, final_desc_md)
+            effective_desc_md = final_desc_md
+        except Exception as desc_exc:
+            sync_res.setdefault("warnings", []).append(
+                f"Created Story {jira_key}, but failed to refresh Jira Description with real key "
+                f"({_sanitize_jira_error_summary(desc_exc)})."
+            )
+
     expected_desc_hash = _compute_description_hash(
-        _adf_to_plain_text(client.text_to_adf(desc_md)).strip()
+        _adf_to_plain_text(client.text_to_adf(effective_desc_md)).strip()
     )
     story["last_synced_description_hash"] = expected_desc_hash
 

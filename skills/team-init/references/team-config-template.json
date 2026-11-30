@@ -3,6 +3,8 @@
   "project_key": "PROJ",
   "jira_board_id": "",
   "epic_link_field": "",
+  "story_points_field": "",
+  "dependency_link_type": "Blocks",
   "jira_base_url": "https://your-org.atlassian.net",
   "sync_mode": "auto",
   "notification_channel": "jira",
