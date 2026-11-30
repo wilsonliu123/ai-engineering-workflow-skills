@@ -110,6 +110,9 @@ class MockJiraHandler(BaseHTTPRequestHandler):
     simulate_get_raw_payload_keys = {}
     simulate_put_error_keys = {}
     reject_customfield_on_create_epics = set()
+    reject_put_fields = set()
+    reject_assignee_keys = set()
+    reject_issue_link_keys = set()
 
     def log_message(self, format, *args):
         pass
@@ -414,6 +417,9 @@ class MockJiraHandler(BaseHTTPRequestHandler):
         elif self.path == "/rest/api/3/issueLink":
             inward_key = ((data.get("inwardIssue") or {}).get("key") or "").strip()
             outward_key = ((data.get("outwardIssue") or {}).get("key") or "").strip()
+            if inward_key in self.reject_issue_link_keys or outward_key in self.reject_issue_link_keys or "*" in self.reject_issue_link_keys:
+                self._send_json(400, {"errorMessages": [f"Simulated issueLink rejection for {inward_key}->{outward_key}"]})
+                return
             if outward_key in self.stored_issues and inward_key in self.stored_issues:
                 links = self.stored_issues[outward_key].setdefault("fields", {}).setdefault("issuelinks", [])
                 links.append({"type": data.get("type") or {"name": "Blocks"}, "inwardIssue": self.stored_issues[inward_key]})
@@ -457,6 +463,9 @@ class MockJiraHandler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/rest/api/3/issue/") and self.path.endswith("/assignee"):
             key = self.path.split("/rest/api/3/issue/", 1)[1].split("/")[0]
+            if key in self.reject_assignee_keys or "*" in self.reject_assignee_keys:
+                self._send_json(403, {"errorMessages": ["You do not have permission to assign issues."]})
+                return
             existing = self.stored_issues.get(key) or {"key": key, "fields": {"status": {"name": "In Progress"}}}
             acct_id = data.get("accountId")
             existing.setdefault("fields", {})["assignee"] = {"accountId": acct_id} if acct_id else None
@@ -475,6 +484,10 @@ class MockJiraHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"errorMessages": ["Issue Does Not Exist"]})
                 return
             fields = data.get("fields") or {}
+            for fk in fields:
+                if fk in self.reject_put_fields:
+                    self._send_json(400, {"errors": {fk: f"Field '{fk}' cannot be set on edit screen."}})
+                    return
             existing = self.stored_issues.get(key) or {"key": key, "fields": {"status": {"name": "In Progress"}}}
             existing["fields"].update(fields)
             self.stored_issues[key] = existing
@@ -10461,6 +10474,565 @@ class WorkflowTestSuite(unittest.TestCase):
         finally:
             MockJiraHandler.simulate_get_error_keys.clear()
             MockJiraHandler.simulate_get_raw_payload_keys.clear()
+            MockJiraHandler.simulate_put_error_keys.clear()
+            jira_srv.shutdown()
+            jira_srv.server_close()
+
+    def test_44_issue30_epic_decompose_phase1(self):
+        MockJiraHandler.requests_log.clear()
+        MockJiraHandler.stored_issues.clear()
+        MockJiraHandler.stored_properties.clear()
+        MockJiraHandler.reject_parent_on_create_epics.clear()
+        MockJiraHandler.reject_parent_jql_epics.clear()
+        MockJiraHandler.fail_create_story_titles.clear()
+        MockJiraHandler.simulate_get_404_keys.clear()
+        MockJiraHandler.simulate_put_error_keys.clear()
+        MockJiraHandler.reject_customfield_on_create_epics.clear()
+        MockJiraHandler.reject_put_fields.clear()
+        MockJiraHandler.reject_assignee_keys.clear()
+        MockJiraHandler.reject_issue_link_keys.clear()
+
+        mod = self._load_jira_sync_module()
+
+        # 1. Config defaults & template verification (G4)
+        self.assertEqual(mod.DEFAULT_TEAM_CONFIG.get("story_points_field"), "")
+        self.assertEqual(mod.DEFAULT_TEAM_CONFIG.get("dependency_link_type"), "Blocks")
+        cfg_tmpl = json.loads((SKILLS_DIR / "team-init" / "references" / "team-config-template.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_tmpl.get("story_points_field"), "")
+        self.assertEqual(cfg_tmpl.get("dependency_link_type"), "Blocks")
+
+        # 2. format_story_description unit checks: backward compat + user_story (dict/str, zh-TW/en) + team/target_repo + shared_contracts + ADF invariants (G3)
+        legacy_story = {
+            "jira_key": "LEG-1",
+            "title": "Legacy Minimal Story",
+            "scope_in": "Build X",
+            "scope_out": "N/A",
+            "change_surface": {"has_ui": False, "has_api": True, "has_data": False},
+            "risk_level": "medium",
+            "acceptance_criteria": [{"id": "AC-001", "description": "Works cleanly"}],
+            "design": {"summary": "Follow standard architecture.", "api_spec": "GET /x"},
+            "auto_decisions": ["Use default pagination"],
+            "material_decisions": ["Require auth"],
+        }
+        leg_zh = mod.format_story_description(legacy_story, {"language": "zh-TW"})
+        self.assertIn("# LEG-1: Legacy Minimal Story", leg_zh)
+        self.assertNotIn("用戶故事", leg_zh)
+        self.assertIn("## 1. 範圍界定", leg_zh)
+        self.assertIn("## 2. 驗收條件", leg_zh)
+        self.assertIn("## 3. 技術設計摘要", leg_zh)
+        self.assertIn("### 3.2 跨邊界 API 與介面契約", leg_zh)
+        self.assertIn("## 4. AI 預設細節清單（抓大放小）", leg_zh)
+        self.assertIn("## 5. 關鍵人工決策記錄", leg_zh)
+        self.assertNotIn("歸屬團隊", leg_zh)
+        self.assertNotIn("共用契約", leg_zh)
+        self._assert_valid_adf_invariants(mod.JiraClient.text_to_adf(leg_zh))
+
+        # Blank / whitespace-only user_story must preserve original numbering
+        for empty_us in ("   ", {"as_a": "  ", "i_want": "", "so_that": "   "}):
+            st_empty_us = dict(legacy_story, user_story=empty_us)
+            md_empty_us = mod.format_story_description(st_empty_us, {"language": "en"})
+            self.assertNotIn("User Story", md_empty_us)
+            self.assertIn("## 1. Scope", md_empty_us)
+            self.assertIn("## 2. Acceptance Criteria", md_empty_us)
+            self.assertIn("## 3. Technical Design Summary", md_empty_us)
+            self._assert_valid_adf_invariants(mod.JiraClient.text_to_adf(md_empty_us))
+
+        # Structured dict user_story + team/target_repo + shared_contracts (zh-TW & en)
+        rich_story = {
+            "jira_key": "EP-101",
+            "title": "Tenant Audit Log API",
+            "user_story": {
+                "as_a": "Tenant Admin",
+                "i_want": "query audit logs by date range",
+                "so_that": "I can verify compliance events",
+            },
+            "team": "server",
+            "target_repo": "backend-repo",
+            "scope_in": "Audit log query endpoint",
+            "scope_out": "Export to S3",
+            "change_surface": {"has_ui": True, "has_api": True, "has_data": False},
+            "risk_level": "high",
+            "acceptance_criteria": [{"id": "AC-001", "description": "Tenant isolation enforced"}],
+            "design": {"summary": "Add filtered endpoint", "ui_spec": "Table view", "api_spec": "GET /audit"},
+            "shared_contracts": ["AuditEvent v1", "AuthContext header"],
+            "auto_decisions": ["Default page size 20"],
+            "material_decisions": ["90-day retention"],
+        }
+        rich_zh = mod.format_story_description(rich_story, {"language": "zh-TW"})
+        self.assertIn("## 1. 用戶故事 (User Story)", rich_zh)
+        self.assertIn("Tenant Admin", rich_zh)
+        self.assertIn("query audit logs by date range", rich_zh)
+        self.assertIn("I can verify compliance events", rich_zh)
+        self.assertIn("## 2. 範圍界定", rich_zh)
+        self.assertIn("- **歸屬團隊／倉庫：** server / backend-repo", rich_zh)
+        self.assertIn("UI=True, API=True, Data=False", rich_zh)
+        self.assertIn("`high`", rich_zh)
+        self.assertIn("## 3. 驗收條件", rich_zh)
+        self.assertIn("## 4. 技術設計摘要", rich_zh)
+        self.assertIn("### 4.1 畫面狀態與文案", rich_zh)
+        self.assertIn("### 4.2 跨邊界 API 與介面契約", rich_zh)
+        self.assertIn("### 共用契約 (Shared Contracts)", rich_zh)
+        self.assertIn("- AuditEvent v1", rich_zh)
+        self.assertIn("- AuthContext header", rich_zh)
+        self.assertIn("## 5. AI 預設細節清單（抓大放小）", rich_zh)
+        self.assertIn("## 6. 關鍵人工決策記錄", rich_zh)
+        self._assert_valid_adf_invariants(mod.JiraClient.text_to_adf(rich_zh))
+
+        rich_en = mod.format_story_description(rich_story, {"language": "en"})
+        self.assertIn("## 1. User Story", rich_en)
+        self.assertIn("- **As a:** Tenant Admin", rich_en)
+        self.assertIn("- **I want:** query audit logs by date range", rich_en)
+        self.assertIn("- **So that:** I can verify compliance events", rich_en)
+        self.assertIn("## 2. Scope", rich_en)
+        self.assertIn("- **Owner Team / Repo:** server / backend-repo", rich_en)
+        self.assertIn("## 3. Acceptance Criteria", rich_en)
+        self.assertIn("## 4. Technical Design Summary", rich_en)
+        self.assertIn("### 4.1 UI States, Wireframe & Copy", rich_en)
+        self.assertIn("### 4.2 Cross-Boundary API / Contract", rich_en)
+        self.assertIn("### Shared Contracts", rich_en)
+        self.assertIn("## 5. Auto-Decided Defaults", rich_en)
+        self.assertIn("## 6. Confirmed Material Decisions", rich_en)
+        self._assert_valid_adf_invariants(mod.JiraClient.text_to_adf(rich_en))
+
+        # Single-string user_story + team-only and target_repo-only formatting
+        str_us_story = {
+            "jira_key": "EP-102",
+            "title": "String User Story",
+            "user_story": "As a developer, I want structured warnings, so that failures stay diagnosable.",
+            "team": "frontend",
+            "scope_in": "Banner UI",
+            "scope_out": "None",
+            "change_surface": {"has_ui": True, "has_api": False, "has_data": False},
+            "acceptance_criteria": [{"id": "AC-001", "description": "Shows warning"}],
+        }
+        str_us_en = mod.format_story_description(str_us_story, {"language": "en"})
+        self.assertIn("## 1. User Story", str_us_en)
+        self.assertIn("As a developer, I want structured warnings", str_us_en)
+        self.assertIn("- **Owner Team / Repo:** frontend", str_us_en)
+        self._assert_valid_adf_invariants(mod.JiraClient.text_to_adf(str_us_en))
+
+        # 3. _validate_and_plan_epic_stories strict boolean, risk_level, label sanitization & invalid-type checks
+        planned, _, _ = mod._validate_and_plan_epic_stories(json.dumps([
+            {
+                "id": "B1",
+                "title": "Strict Bool Top-Level",
+                "has_ui": "false",
+                "has_api": "true",
+                "has_data": "0",
+                "risk_level": "HIGH",
+                "labels": ["backend", " auth flow ", "backend", "   ", "a\tb\nc"],
+                "team": "server",
+                "target_repo": "api-repo",
+            },
+            {
+                "id": "B2",
+                "title": "Strict Bool Nested",
+                "change_surface": {"has_ui": True, "has_api": "no", "has_data": "1"},
+                "risk_level": "not-a-valid-risk",
+            },
+        ]))
+        self.assertEqual(planned[0]["change_surface"], {"has_ui": False, "has_api": True, "has_data": False})
+        self.assertEqual(planned[0]["risk_level"], "high")
+        self.assertEqual(planned[0]["labels"], ["backend", "auth-flow", "a-b-c"])
+        self.assertEqual(planned[0]["team"], "server")
+        self.assertEqual(planned[0]["target_repo"], "api-repo")
+        self.assertEqual(planned[1]["change_surface"], {"has_ui": True, "has_api": False, "has_data": True})
+        self.assertEqual(planned[1]["risk_level"], "medium")
+
+        for bad_spec in (
+            [{"id": "X1", "title": "Bad CS", "change_surface": "invalid"}],
+            [{"id": "X2", "title": "Bad US", "user_story": 12345}],
+            [{"id": "X3", "title": "Bad Labels", "labels": "not-a-list"}],
+            [{"id": "X4", "title": "Bad Label Item", "labels": [123]}],
+            [{"id": "X5", "title": "Bad Team", "team": ["server"]}],
+        ):
+            with self.assertRaises(ValueError):
+                mod._validate_and_plan_epic_stories(json.dumps(bad_spec))
+
+        jira_srv = HTTPServer(("127.0.0.1", 0), MockJiraHandler)
+        jira_port = jira_srv.server_port
+        t_jira = threading.Thread(target=jira_srv.serve_forever, daemon=True)
+        t_jira.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                roles = {
+                    "pm": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": "acc-alice", "api_token": "tok-secret-issue30"},
+                    "developer": {"name": "Bob Lin", "email": "bob@team.io", "jira_account_id": "acc-bob"},
+                    "reviewer": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": "acc-alice"},
+                    "qa": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": "acc-alice"},
+                    "release_manager": {"name": "Alice Chen", "email": "alice@team.io", "jira_account_id": "acc-alice"},
+                }
+                self.assertEqual(
+                    run_cli(
+                        root, "init",
+                        "--project-key", "E30",
+                        "--jira-url", f"http://127.0.0.1:{jira_port}",
+                        "--roles-json", json.dumps(roles),
+                    ).returncode,
+                    0,
+                )
+                cfg_p = root / ".ai-workflow" / "team-config.json"
+                cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+                cfg_d["story_points_field"] = "customfield_10016"
+                cfg_d["dependency_link_type"] = "Blocks"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+
+                MockJiraHandler.stored_issues["E30-10"] = {
+                    "key": "E30-10",
+                    "fields": {"summary": "Issue 30 Full Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+
+                full_stories = [
+                    {
+                        "id": "S1",
+                        "title": "Auth Token API",
+                        "summary": "Issue JWT tokens with strict tenant check",
+                        "user_story": {
+                            "as_a": "API Consumer",
+                            "i_want": "exchange credentials for a scoped token",
+                            "so_that": "downstream APIs enforce tenant boundaries",
+                        },
+                        "has_ui": False,
+                        "has_api": True,
+                        "has_data": "false",
+                        "risk_level": "high",
+                        "assignee": "bob@team.io",
+                        "story_points": 5,
+                        "labels": ["backend", "auth flow", "backend", "  "],
+                        "team": "server",
+                        "target_repo": "backend-repo",
+                        "shared_contracts": ["AuthTokenDTO v1"],
+                        "acceptance_criteria": ["AC-001:Valid login returns scoped JWT"],
+                    },
+                    {
+                        "id": "S2",
+                        "title": "Login Screen UI",
+                        "summary": "Web login form wired to Auth Token API",
+                        "user_story": "As an end user, I want a clean login form, so that I can sign in securely.",
+                        "change_surface": {"has_ui": "true", "has_api": "false", "has_data": 0},
+                        "risk_level": "critical",
+                        "assignee": "carol@team.io",
+                        "story_points": 3,
+                        "labels": ["frontend ui"],
+                        "team": "web",
+                        "target_repo": "web-repo",
+                        "depends_on": ["S1"],
+                        "shared_contracts": ["AuthTokenDTO v1"],
+                        "acceptance_criteria": ["AC-001:Form submits credentials and stores token"],
+                    },
+                ]
+
+                # 4. Preview (dry_run) surfaces all new metadata and performs ZERO Jira write calls
+                MockJiraHandler.requests_log.clear()
+                prev = run_cli(root, "epic-decompose", "--epic", "E30-10", "--stories-json", json.dumps(full_stories))
+                self.assertEqual(prev.returncode, 0, prev.stderr)
+                prev_out = json.loads(prev.stdout)
+                self.assertTrue(prev_out["dry_run"])
+                self.assertEqual(prev_out["stories_to_create"][0]["change_surface"], {"has_ui": False, "has_api": True, "has_data": False})
+                self.assertEqual(prev_out["stories_to_create"][0]["risk_level"], "high")
+                self.assertEqual(prev_out["stories_to_create"][0]["assignee"], "bob@team.io")
+                self.assertEqual(prev_out["stories_to_create"][0]["labels"], ["backend", "auth-flow"])
+                self.assertEqual(prev_out["stories_to_create"][0]["team"], "server")
+                self.assertEqual(prev_out["stories_to_create"][0]["target_repo"], "backend-repo")
+                self.assertIsInstance(prev_out["stories_to_create"][0]["user_story"], dict)
+                self.assertEqual(prev_out["stories_to_create"][1]["change_surface"], {"has_ui": True, "has_api": False, "has_data": False})
+                self.assertEqual(prev_out["stories_to_create"][1]["risk_level"], "critical")
+                self.assertFalse(any(m in ("POST", "PUT") and p != "/rest/api/3/search/jql" for m, p, _, _ in MockJiraHandler.requests_log))
+
+                # 5. Live --apply full happy path (G1 + G2 + G3 + G4)
+                MockJiraHandler.requests_log.clear()
+                app = run_cli(root, "epic-decompose", "--epic", "E30-10", "--stories-json", json.dumps(full_stories), "--apply")
+                self.assertEqual(app.returncode, 0, app.stderr)
+                app_out = json.loads(app.stdout)
+                self.assertTrue(app_out["ok"])
+                self.assertEqual(app_out["total_created"], 2)
+                c1, c2 = app_out["created_stories"][0], app_out["created_stories"][1]
+                k1, k2 = c1["jira_key"], c2["jira_key"]
+
+                # Verify POST /issue kept minimal base_fields (no labels/assignee/story_points on create!)
+                post_issues = [d for m, p, d, _ in MockJiraHandler.requests_log if m == "POST" and p == "/rest/api/3/issue"]
+                self.assertEqual(len(post_issues), 2)
+                for pi in post_issues:
+                    flds = pi.get("fields") or {}
+                    self.assertNotIn("labels", flds)
+                    self.assertNotIn("assignee", flds)
+                    self.assertNotIn("customfield_10016", flds)
+
+                # Verify G1: live Jira descriptions use real keys (ZERO # E30-10:S1 / E30-10:S2 placeholders!) & matching hash
+                for ck, sid in ((k1, "S1"), (k2, "S2")):
+                    live_desc_adf = MockJiraHandler.stored_issues[ck]["fields"]["description"]
+                    self._assert_valid_adf_invariants(live_desc_adf)
+                    live_plain = mod._adf_to_plain_text(live_desc_adf).strip()
+                    self.assertIn(f"{ck}:", live_plain)
+                    self.assertNotIn(f"E30-10:{sid}", live_plain)
+                    disk_st = json.loads((root / ".ai-workflow" / "active" / f"{ck}.json").read_text(encoding="utf-8"))
+                    self.assertEqual(disk_st["last_synced_description_hash"], mod._compute_description_hash(live_plain))
+
+                # Verify G2 & G3 in live Jira descriptions & disk active JSON
+                plain1 = mod._adf_to_plain_text(MockJiraHandler.stored_issues[k1]["fields"]["description"])
+                self.assertIn("用戶故事 (User Story)", plain1)
+                self.assertIn("API Consumer", plain1)
+                self.assertIn("server / backend-repo", plain1)
+                self.assertIn("UI=False, API=True, Data=False", plain1)
+                self.assertIn("high", plain1)
+                self.assertIn("AuthTokenDTO v1", plain1)
+                plain2 = mod._adf_to_plain_text(MockJiraHandler.stored_issues[k2]["fields"]["description"])
+                self.assertIn("用戶故事 (User Story)", plain2)
+                self.assertIn("As an end user, I want a clean login form", plain2)
+                self.assertIn("web / web-repo", plain2)
+                self.assertIn("UI=True, API=False, Data=False", plain2)
+                self.assertIn("critical", plain2)
+
+                disk1 = json.loads((root / ".ai-workflow" / "active" / f"{k1}.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk1["change_surface"], {"has_ui": False, "has_api": True, "has_data": False})
+                self.assertEqual(disk1["risk_level"], "high")
+                self.assertEqual(disk1["team"], "server")
+                self.assertEqual(disk1["target_repo"], "backend-repo")
+                self.assertEqual(disk1["labels"], ["backend", "auth-flow"])
+                self.assertEqual(disk1["assignee"], "bob@team.io")
+                self.assertEqual(disk1["user_story"]["as_a"], "API Consumer")
+
+                # Verify G4 post-create fields: assignee (config + exact email lookup), labels, story_points, Blocks link
+                self.assertEqual(MockJiraHandler.stored_issues[k1]["fields"]["assignee"]["accountId"], "acc-bob")
+                self.assertEqual(MockJiraHandler.stored_issues[k2]["fields"]["assignee"]["accountId"], "acc-carol-resolved")
+                self.assertEqual(MockJiraHandler.stored_issues[k1]["fields"]["labels"], ["backend", "auth-flow"])
+                self.assertEqual(MockJiraHandler.stored_issues[k2]["fields"]["labels"], ["frontend-ui"])
+                self.assertEqual(MockJiraHandler.stored_issues[k1]["fields"]["customfield_10016"], 5)
+                self.assertEqual(MockJiraHandler.stored_issues[k2]["fields"]["customfield_10016"], 3)
+
+                link_calls = [d for m, p, d, _ in MockJiraHandler.requests_log if m == "POST" and p == "/rest/api/3/issueLink"]
+                self.assertEqual(len(link_calls), 1)
+                self.assertEqual(link_calls[0]["type"]["name"], "Blocks")
+                self.assertEqual(link_calls[0]["inwardIssue"]["key"], k1)
+                self.assertEqual(link_calls[0]["outwardIssue"]["key"], k2)
+                self.assertEqual(app_out["issue_links_created"], [{"type": "Blocks", "inward_key": k1, "outward_key": k2}])
+                self.assertEqual(app_out["issue_link_warnings"], [])
+                self.assertEqual(c1["labels"], ["backend", "auth-flow"])
+                self.assertEqual(c1["team"], "server")
+                self.assertEqual(c1["target_repo"], "backend-repo")
+                self.assertEqual(c1["risk_level"], "high")
+                self.assertEqual(c1["change_surface"], {"has_ui": False, "has_api": True, "has_data": False})
+
+                # 6. Epic parent->epic_link_field fallback NOT masked + configurable dependency_link_type (localized)
+                MockJiraHandler.stored_issues["E30-20"] = {
+                    "key": "E30-20",
+                    "fields": {"summary": "Fallback Link Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                MockJiraHandler.reject_parent_on_create_epics.add("E30-20")
+                cfg_d["epic_link_field"] = "customfield_10014"
+                cfg_d["dependency_link_type"] = "阻擋"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+
+                fb_stories = [
+                    {"id": "FB1", "title": "Base Fallback", "labels": ["core"], "story_points": 2, "assignee": "bob@team.io"},
+                    {"id": "FB2", "title": "Child Fallback", "depends_on": ["FB1"], "labels": ["web"], "story_points": 3},
+                ]
+                MockJiraHandler.requests_log.clear()
+                fb_app = run_cli(root, "epic-decompose", "--epic", "E30-20", "--stories-json", json.dumps(fb_stories), "--apply")
+                self.assertEqual(fb_app.returncode, 0, fb_app.stderr)
+                fb_out = json.loads(fb_app.stdout)
+                fb_k1, fb_k2 = fb_out["created_stories"][0]["jira_key"], fb_out["created_stories"][1]["jira_key"]
+                self.assertEqual(fb_out["created_stories"][0]["epic_link_mode"], "epic_link_field")
+                self.assertEqual(MockJiraHandler.stored_issues[fb_k1]["fields"]["customfield_10014"], "E30-20")
+                self.assertEqual(MockJiraHandler.stored_issues[fb_k1]["fields"]["labels"], ["core"])
+                self.assertEqual(MockJiraHandler.stored_issues[fb_k1]["fields"]["customfield_10016"], 2)
+                self.assertEqual(MockJiraHandler.stored_issues[fb_k1]["fields"]["assignee"]["accountId"], "acc-bob")
+                self.assertEqual(fb_out["issue_links_created"], [{"type": "阻擋", "inward_key": fb_k1, "outward_key": fb_k2}])
+
+                # 7. Non-fatal warnings: assignee email mismatch (no res[0]!), rejected fields, rejected issueLink, unset/invalid story_points_field, zero token leaks
+                MockJiraHandler.stored_issues["E30-30"] = {
+                    "key": "E30-30",
+                    "fields": {"summary": "Warning Resilience Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                # 7a: Exact-match assignee mismatch + Jira rejecting customfield_10016, labels, assignee & issueLink
+                MockJiraHandler.reject_put_fields.update({"customfield_10016", "labels"})
+                MockJiraHandler.reject_issue_link_keys.add("*")
+                MockJiraHandler.reject_assignee_keys.add("*")
+                warn_stories = [
+                    {
+                        "id": "W1",
+                        "title": "Mismatch Assignee Story",
+                        "assignee": "stranger@other.io",
+                        "labels": ["rejected-label"],
+                        "story_points": 8,
+                    },
+                    {
+                        "id": "W2",
+                        "title": "Rejected Assign & Link Story",
+                        "assignee": "bob@team.io",
+                        "depends_on": ["W1"],
+                    },
+                ]
+                MockJiraHandler.requests_log.clear()
+                warn_res = run_cli(root, "epic-decompose", "--epic", "E30-30", "--stories-json", json.dumps(warn_stories), "--apply")
+                self.assertEqual(warn_res.returncode, 0, warn_res.stderr)
+                self.assertNotIn("tok-secret-issue30", warn_res.stdout + warn_res.stderr)
+                warn_out = json.loads(warn_res.stdout)
+                self.assertTrue(warn_out["ok"])
+                self.assertEqual(warn_out["total_created"], 2)
+                wk1, wk2 = warn_out["created_stories"][0]["jira_key"], warn_out["created_stories"][1]["jira_key"]
+                # W1: stranger@other.io did NOT match alice@team.io -> ZERO PUT /assignee for wk1!
+                self.assertNotIn("assignee", MockJiraHandler.stored_issues[wk1]["fields"])
+                self.assertFalse(any(m == "PUT" and p == f"/rest/api/3/issue/{wk1}/assignee" for m, p, _, _ in MockJiraHandler.requests_log))
+                # Warnings captured cleanly for mismatch assignee, labels, story_points, rejected assignee, rejected issueLink
+                all_warns_txt = "\n".join(warn_out["warnings"])
+                self.assertIn("stranger@other.io", all_warns_txt)
+                self.assertIn("labels", all_warns_txt)
+                self.assertIn("customfield_10016", all_warns_txt)
+                self.assertTrue(len(warn_out["issue_link_warnings"]) == 1)
+                self.assertEqual(warn_out["issue_links_created"], [])
+                self.assertTrue(len(warn_out["metadata_warnings"]) >= 3)
+                # Description refresh PUT still succeeded cleanly (not in reject_put_fields)!
+                self.assertIn(f"{wk1}:", mod._adf_to_plain_text(MockJiraHandler.stored_issues[wk1]["fields"]["description"]))
+                MockJiraHandler.reject_put_fields.clear()
+                MockJiraHandler.reject_issue_link_keys.clear()
+                MockJiraHandler.reject_assignee_keys.clear()
+
+                # 7b: Unset story_points_field emits helpful non-blocking note; invalid story_points_field refuses to clobber core field
+                MockJiraHandler.stored_issues["E30-31"] = {
+                    "key": "E30-31",
+                    "fields": {"summary": "Unset SP Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                cfg_d["story_points_field"] = ""
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+                unset_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-31",
+                    "--stories-json", json.dumps([{"id": "SP1", "title": "Local SP Only", "story_points": 5}]),
+                    "--apply",
+                )
+                self.assertEqual(unset_res.returncode, 0, unset_res.stderr)
+                unset_out = json.loads(unset_res.stdout)
+                self.assertTrue(any("story_points_field" in w for w in unset_out["warnings"]))
+
+                cfg_d["story_points_field"] = "summary"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+                MockJiraHandler.requests_log.clear()
+                bad_sp_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-31",
+                    "--stories-json", json.dumps([{"id": "SP2", "title": "Guard Core Field", "story_points": 3}]),
+                    "--apply",
+                )
+                self.assertEqual(bad_sp_res.returncode, 0, bad_sp_res.stderr)
+                bad_sp_out = json.loads(bad_sp_res.stdout)
+                sp2_key = bad_sp_out["created_stories"][0]["jira_key"]
+                self.assertEqual(MockJiraHandler.stored_issues[sp2_key]["fields"]["summary"], "Guard Core Field")
+                self.assertTrue(any("customfield_" in w for w in bad_sp_out["warnings"]))
+
+                # 7c: Description refresh PUT failure is non-fatal and does NOT block independent labels/story_points updates
+                MockJiraHandler.stored_issues["E30-32"] = {
+                    "key": "E30-32",
+                    "fields": {"summary": "Desc Refresh Fail Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                cfg_d["story_points_field"] = "customfield_10016"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+                MockJiraHandler.reject_put_fields.add("description")
+                df_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-32",
+                    "--stories-json", json.dumps([
+                        {"id": "DF1", "title": "Desc Fail Isolated", "labels": ["still-applied"], "story_points": 2}
+                    ]),
+                    "--apply",
+                )
+                MockJiraHandler.reject_put_fields.clear()
+                self.assertEqual(df_res.returncode, 0, df_res.stderr)
+                df_out = json.loads(df_res.stdout)
+                self.assertTrue(df_out["ok"])
+                df_key = df_out["created_stories"][0]["jira_key"]
+                self.assertTrue(any("refresh Jira Description" in w for w in df_out["warnings"]))
+                self.assertEqual(MockJiraHandler.stored_issues[df_key]["fields"]["labels"], ["still-applied"])
+                self.assertEqual(MockJiraHandler.stored_issues[df_key]["fields"]["customfield_10016"], 2)
+                df_disk = json.loads((root / ".ai-workflow" / "active" / f"{df_key}.json").read_text(encoding="utf-8"))
+                df_live_plain = mod._adf_to_plain_text(MockJiraHandler.stored_issues[df_key]["fields"]["description"]).strip()
+                self.assertEqual(df_disk["last_synced_description_hash"], mod._compute_description_hash(df_live_plain))
+
+                # 7d: Live English mode epic-decompose --apply renders English User Story / Owner Team / Shared Contracts
+                MockJiraHandler.stored_issues["E30-33"] = {
+                    "key": "E30-33",
+                    "fields": {"summary": "English Live Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                cfg_d["language"] = "en"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+                en_live_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-33",
+                    "--stories-json", json.dumps([{
+                        "id": "EN1",
+                        "title": "English Story",
+                        "user_story": {"as_a": "Admin", "i_want": "audit logs", "so_that": "compliance holds"},
+                        "team": "platform",
+                        "target_repo": "core-api",
+                        "shared_contracts": ["AuditEventV1"],
+                        "acceptance_criteria": ["AC-001:Returns logs"],
+                    }]),
+                    "--apply",
+                )
+                self.assertEqual(en_live_res.returncode, 0, en_live_res.stderr)
+                en_k = json.loads(en_live_res.stdout)["created_stories"][0]["jira_key"]
+                en_live_plain = mod._adf_to_plain_text(MockJiraHandler.stored_issues[en_k]["fields"]["description"])
+                self.assertIn("1. User Story", en_live_plain)
+                self.assertIn("Owner Team / Repo: platform / core-api", en_live_plain)
+                self.assertIn("Shared Contracts", en_live_plain)
+                self.assertIn("AuditEventV1", en_live_plain)
+                cfg_d["language"] = "zh-TW"
+                cfg_p.write_text(json.dumps(cfg_d, indent=2) + "\n", encoding="utf-8")
+
+                # 8. G1 sync-story --create post-create description key fix when Jira returns a different key
+                MockJiraHandler.requests_log.clear()
+                sc_res = run_cli(
+                    root, "sync-story",
+                    "--key", "E30-999",
+                    "--title", "Created Via Sync Story",
+                    "--ac", "AC-001:Real key written to description",
+                    "--status", "draft",
+                    "--create",
+                )
+                self.assertEqual(sc_res.returncode, 0, sc_res.stderr)
+                sc_out = json.loads(sc_res.stdout)
+                real_sc_key = sc_out["jira_key"]
+                self.assertNotEqual(real_sc_key, "E30-999")
+                sc_live_plain = mod._adf_to_plain_text(MockJiraHandler.stored_issues[real_sc_key]["fields"]["description"]).strip()
+                self.assertIn(f"{real_sc_key}: Created Via Sync Story", sc_live_plain)
+                self.assertNotIn("E30-999:", sc_live_plain)
+                sc_disk = json.loads((root / ".ai-workflow" / "active" / f"{real_sc_key}.json").read_text(encoding="utf-8"))
+                self.assertEqual(sc_disk["last_synced_description_hash"], mod._compute_description_hash(sc_live_plain))
+
+                # 9. Backward compatibility: legacy minimal --stories-json produces original section numbering
+                MockJiraHandler.stored_issues["E30-40"] = {
+                    "key": "E30-40",
+                    "fields": {"summary": "Legacy Epic", "issuetype": {"name": "Epic"}, "status": {"name": "To Do"}},
+                }
+                leg_res = run_cli(
+                    root, "epic-decompose", "--epic", "E30-40",
+                    "--stories-json", json.dumps([{"id": "L1", "title": "Legacy Minimal", "acceptance_criteria": ["AC-001:Works"]}]),
+                    "--apply",
+                )
+                self.assertEqual(leg_res.returncode, 0, leg_res.stderr)
+                leg_key = json.loads(leg_res.stdout)["created_stories"][0]["jira_key"]
+                leg_plain = mod._adf_to_plain_text(MockJiraHandler.stored_issues[leg_key]["fields"]["description"])
+                self.assertIn(f"{leg_key}: Legacy Minimal", leg_plain)
+                self.assertIn("1. 範圍界定", leg_plain)
+                self.assertIn("2. 驗收條件", leg_plain)
+                self.assertIn("3. 技術設計摘要", leg_plain)
+                self.assertNotIn("用戶故事", leg_plain)
+                self.assertNotIn("歸屬團隊", leg_plain)
+                self.assertNotIn("共用契約", leg_plain)
+
+                # 10. G7 Skill documentation consistency checks
+                plan_skill = (SKILLS_DIR / "team-plan" / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("AuthN/AuthZ", plan_skill)
+                self.assertIn("Codegen", plan_skill)
+                self.assertIn("user_story", plan_skill)
+                self.assertIn("story_points_field", plan_skill)
+                self.assertIn("dependency_link_type", plan_skill)
+                self.assertIn("reuse existing", plan_skill.lower())
+                spec_skill = (SKILLS_DIR / "team-spec" / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn("user_story", spec_skill)
+        finally:
+            MockJiraHandler.reject_parent_on_create_epics.clear()
+            MockJiraHandler.reject_put_fields.clear()
+            MockJiraHandler.reject_assignee_keys.clear()
+            MockJiraHandler.reject_issue_link_keys.clear()
             MockJiraHandler.simulate_put_error_keys.clear()
             jira_srv.shutdown()
             jira_srv.server_close()
