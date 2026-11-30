@@ -107,6 +107,7 @@ class MockJiraHandler(BaseHTTPRequestHandler):
     fail_create_story_titles = set()
     simulate_get_404_keys = set()
     simulate_get_error_keys = {}
+    simulate_get_raw_payload_keys = {}
     simulate_put_error_keys = {}
     reject_customfield_on_create_epics = set()
 
@@ -207,7 +208,9 @@ class MockJiraHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"errorMessages": ["Property not found"]})
         elif clean_path.startswith("/rest/api/3/issue/"):
             key = clean_path.split("/rest/api/3/issue/", 1)[1].split("/")[0]
-            if key in self.simulate_get_error_keys:
+            if key in self.simulate_get_raw_payload_keys:
+                self._send_json(200, self.simulate_get_raw_payload_keys[key])
+            elif key in self.simulate_get_error_keys:
                 err_code = int(self.simulate_get_error_keys[key])
                 self._send_json(err_code, {"errorMessages": [f"Simulated GET failure HTTP {err_code} for {key}"]})
             elif key in self.simulate_get_404_keys:
@@ -10142,7 +10145,311 @@ class WorkflowTestSuite(unittest.TestCase):
                 self.assertFalse(off_out["bug_description_backfill"]["updated"])
                 self.assertEqual(MockJiraHandler.requests_log, [])
 
-                # B9. Skill & Governance doc consistency for Issue #28
+                # B10. Round 1 PR #29 Review Regressions (I-1..I-5, N-1..N-2)
+                # [I-1a] Markdown table in --root-cause flattened so re-run is idempotent and rework cleanly replaces it
+                tbl_doc = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 問題原因 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "( 由 RD 填寫 )"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 解決辦法 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "( 由 RD 填寫 )"}]},
+                    ],
+                }
+                md_table_rc = "| Env | Status |\n|---|---|\n| Prod | 500 |"
+                res_tbl_1 = backfill_fn(tbl_doc, root_cause=md_table_rc, solution="Fix handler")
+                self.assertTrue(res_tbl_1["updated"])
+                self._assert_valid_adf_invariants(res_tbl_1["description"])
+                self.assertEqual(res_tbl_1["preserved_rich_nodes"], 0)
+                self.assertFalse(any(b.get("type") == "table" for b in res_tbl_1["description"]["content"]))
+                res_tbl_2 = backfill_fn(res_tbl_1["description"], root_cause=md_table_rc, solution="Fix handler")
+                self.assertFalse(res_tbl_2["updated"])
+                self.assertEqual(res_tbl_2["status"], "no_change")
+                res_tbl_3 = backfill_fn(res_tbl_1["description"], root_cause="Replaced with plain text", solution="Fix handler")
+                self.assertTrue(res_tbl_3["updated"])
+                tbl_3_txt = mod._adf_to_plain_text(res_tbl_3["description"])
+                self.assertIn("Replaced with plain text", tbl_3_txt)
+                self.assertNotIn("Env | Status", tbl_3_txt)
+                self.assertNotIn("Prod | 500", tbl_3_txt)
+
+                # [I-1b] Boundary-colliding lines (Impact:, [API Error 500], Notes:) never duplicate or strand on re-run
+                boundary_rc = "Impact:\nAll retries fail.\n\n[API Error 500]\n\n備註：\n僅影響 iOS"
+                res_bnd_1 = backfill_fn(tbl_doc, root_cause=boundary_rc, solution="Verification:\nChecked locally")
+                self.assertTrue(res_bnd_1["updated"])
+                self._assert_valid_adf_invariants(res_bnd_1["description"])
+                res_bnd_2 = backfill_fn(res_bnd_1["description"], root_cause=boundary_rc, solution="Verification:\nChecked locally")
+                self.assertFalse(res_bnd_2["updated"])
+                self.assertEqual(res_bnd_2["status"], "no_change")
+                res_bnd_3 = backfill_fn(res_bnd_1["description"], root_cause="Clean root cause", solution="Clean solution")
+                self.assertTrue(res_bnd_3["updated"])
+                bnd_3_txt = mod._adf_to_plain_text(res_bnd_3["description"])
+                self.assertIn("Clean root cause", bnd_3_txt)
+                self.assertIn("Clean solution", bnd_3_txt)
+                for stale_tok in ("Impact:", "All retries fail.", "[API Error 500]", "僅影響 iOS", "Verification:", "Checked locally"):
+                    self.assertNotIn(stale_tok, bnd_3_txt)
+
+                # [I-3] Bracketed RD placeholders ([ 待 RD 填寫 ], [ 由 RD 填寫 ], [ TBD ], 【由 RD 填寫】) cleanly replaced
+                br_placeholder_doc = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 問題原因 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 待 RD 填寫 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ TBD ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 解決辦法 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "【由 RD 填寫】"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 由 RD 填寫 ]"}]},
+                    ],
+                }
+                res_br = backfill_fn(br_placeholder_doc, root_cause="Null header", solution="Validate header")
+                self.assertTrue(res_br["updated"])
+                br_txt = mod._adf_to_plain_text(res_br["description"])
+                self.assertIn("Null header", br_txt)
+                self.assertIn("Validate header", br_txt)
+                for ph in ("待 RD 填寫", "由 RD 填寫", "TBD"):
+                    self.assertNotIn(ph, br_txt)
+
+                # [I-4] Splitting multi-line paragraph with attrs.localId strips localId on sibling paragraphs (zero duplicates!)
+                localid_doc = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {
+                            "type": "paragraph",
+                            "attrs": {"localId": "uuid-dup-1"},
+                            "content": [
+                                {"type": "text", "text": "[ Expected Result ]"},
+                                {"type": "hardBreak"},
+                                {"type": "text", "text": "Works"},
+                                {"type": "hardBreak"},
+                                {"type": "text", "text": "[ 問題原因 ]"},
+                                {"type": "hardBreak"},
+                                {"type": "text", "text": "( 由 RD 填寫 )"},
+                            ],
+                        },
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 解決辦法 ]"}]},
+                        {
+                            "type": "paragraph",
+                            "attrs": {"localId": "uuid-dup-2"},
+                            "content": [
+                                {"type": "text", "text": "( 由 RD 填寫 )"},
+                                {"type": "hardBreak"},
+                                {"type": "text", "text": "[ Attachments ]"},
+                                {"type": "hardBreak"},
+                                {"type": "text", "text": "trace.log"},
+                            ],
+                        },
+                    ],
+                }
+                res_lid = backfill_fn(localid_doc, root_cause="Bad state", solution="Reset state")
+                self.assertTrue(res_lid["updated"])
+                self._assert_valid_adf_invariants(res_lid["description"])
+                seen_lids = [
+                    (b.get("attrs") or {}).get("localId")
+                    for b in res_lid["description"]["content"]
+                    if isinstance(b, dict) and (b.get("attrs") or {}).get("localId")
+                ]
+                self.assertEqual(len(seen_lids), len(set(seen_lids)), f"Duplicate sibling localIds found: {seen_lids}")
+                self.assertNotIn("uuid-dup-1", seen_lids)
+                self.assertNotIn("uuid-dup-2", seen_lids)
+
+                # [N-1] Jira macro rich nodes (extension, bodiedExtension, inlineExtension) + trailing headers + seen_in_expand
+                macro_ext = {"type": "extension", "attrs": {"extensionType": "com.atlassian.jira", "extensionKey": "macro-1"}}
+                macro_bodied = {
+                    "type": "bodiedExtension",
+                    "attrs": {"extensionType": "com.atlassian.jira", "extensionKey": "macro-2"},
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Macro body"}]}],
+                }
+                macro_inline_para = {
+                    "type": "paragraph",
+                    "content": [
+                        {"type": "text", "text": "Widget: "},
+                        {"type": "inlineExtension", "attrs": {"extensionType": "com.atlassian.jira", "extensionKey": "inline-1"}},
+                    ],
+                }
+                quoted_dup_para = {
+                    "type": "paragraph",
+                    "content": [
+                        {"type": "text", "text": "Template reference:"},
+                        {"type": "hardBreak"},
+                        {"type": "text", "text": "[ 問題原因 ]"},
+                        {"type": "hardBreak"},
+                        {"type": "text", "text": "Example line kept verbatim"},
+                    ],
+                }
+                macro_doc = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 問題原因 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "( 由 RD 填寫 )"}]},
+                        _copy.deepcopy(macro_ext),
+                        _copy.deepcopy(macro_bodied),
+                        _copy.deepcopy(macro_inline_para),
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 解決辦法 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "( 由 RD 填寫 )"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "補充說明："}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Keep trailing note"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Workaround:"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Restart worker"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 備註 ]"}]},
+                        _copy.deepcopy(quoted_dup_para),
+                    ],
+                }
+                res_macro = backfill_fn(macro_doc, root_cause="Cache race", solution="Add mutex")
+                self.assertTrue(res_macro["updated"])
+                self.assertEqual(res_macro["preserved_rich_nodes"], 3)
+                self._assert_valid_adf_invariants(res_macro["description"])
+                m_nodes = res_macro["description"]["content"]
+                self.assertEqual(m_nodes[2], macro_ext)
+                self.assertEqual(m_nodes[3], macro_bodied)
+                self.assertEqual(m_nodes[4], macro_inline_para)
+                self.assertIn("Keep trailing note", mod._adf_to_plain_text(res_macro["description"]))
+                self.assertIn("Restart worker", mod._adf_to_plain_text(res_macro["description"]))
+                # Because single-line [ 問題原因 ] was tracked in seen_in_expand, quoted_dup_para stayed unsplit verbatim!
+                self.assertEqual(m_nodes[-1], quoted_dup_para)
+
+                # [I-2] Non-dict Jira GET responses (["unexpected"], "ok", {"fields": "bad"}) + defensive outer exception guard
+                for idx_bad, bad_payload in enumerate((["unexpected"], "ok", {"fields": "bad"}), start=1):
+                    bad_bug_key = json.loads(run_cli(
+                        root, "create-bug", "--key", "BF-1", "--tc-id", "TC-001", "--ac-id", "AC-001",
+                        "--title", f"Non-dict GET bug {idx_bad}", "--severity", "minor",
+                        "--steps", "s", "--expected", "e", "--actual", "a", "--commit", "bf001",
+                    ).stdout)["bug_key"]
+                    MockJiraHandler.simulate_get_raw_payload_keys[bad_bug_key] = bad_payload
+                    MockJiraHandler.requests_log.clear()
+                    comp_nd = run_cli(
+                        root, "complete-task",
+                        "--key", "BF-1",
+                        "--task-id", bad_bug_key,
+                        "--commit", f"nd00{idx_bad}",
+                        "--files", "nd.py",
+                        "--test-result", "pytest ok",
+                        "--root-cause", "Malformed remote payload",
+                        "--solution", "Defensive type check",
+                    )
+                    self.assertEqual(comp_nd.returncode, 0, comp_nd.stderr)
+                    nd_out = json.loads(comp_nd.stdout)
+                    self.assertEqual(nd_out["bug_description_backfill"]["status"], "unsupported_description_format")
+                    self.assertFalse(nd_out["bug_description_backfill"]["updated"])
+                    self.assertIn(nd_out["bug_description_backfill"]["warning"], nd_out["bug_fix_warnings"])
+                    self.assertEqual(len([r for r in MockJiraHandler.requests_log if r[0] == "POST" and r[1] == f"/rest/api/3/issue/{bad_bug_key}/comment"]), 1)
+                    self.assertEqual(MockJiraHandler.stored_issues[bad_bug_key]["fields"]["status"]["name"], "Done")
+                    self.assertEqual([r for r in MockJiraHandler.requests_log if r[0] == "PUT" and r[1] == f"/rest/api/3/issue/{bad_bug_key}"], [])
+                    MockJiraHandler.simulate_get_raw_payload_keys.pop(bad_bug_key, None)
+
+                # Defensive outer exception isolation unit test
+                class _ExplodingClient:
+                    @property
+                    def is_live(self):
+                        raise RuntimeError("unexpected client explosion")
+
+                expl_res = mod._execute_bug_description_backfill(_ExplodingClient(), "BF-99", "rc", "sol", zh=False)
+                self.assertEqual(expl_res["status"], "update_failed")
+                self.assertFalse(expl_res["updated"])
+                self.assertTrue(expl_res["warning"])
+
+                # [I-5a] Story in project key "BUG" (BUG-10) with ordinary TASK-001 (jira_subtask_key="BUG-11") completed via --task-id BUG-11
+                with tempfile.TemporaryDirectory() as tmp_bugproj:
+                    root_bp = Path(tmp_bugproj)
+                    self.assertEqual(
+                        run_cli(root_bp, "init", "--project-key", "BUG", "--jira-url", f"http://127.0.0.1:{jira_port}", "--roles-json", json.dumps(roles)).returncode,
+                        0,
+                    )
+                    self.assertEqual(
+                        run_cli(root_bp, "sync-story", "--key", "BUG-10", "--title", "Normal feature in BUG project", "--ac", "AC-001:Works", "--status", "approved", "--create").returncode,
+                        0,
+                    )
+                    self.assertEqual(
+                        run_cli(root_bp, "create-subtasks", "--key", "BUG-10", "--task", "TASK-001:Build feature:AC-001:pytest").returncode,
+                        0,
+                    )
+                    bp_story_path = root_bp / ".ai-workflow" / "active" / "BUG-10.json"
+                    bp_story = json.loads(bp_story_path.read_text(encoding="utf-8"))
+                    bp_story["tasks"][0]["jira_subtask_key"] = "BUG-11"
+                    bp_story_path.write_text(json.dumps(bp_story, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    MockJiraHandler.stored_issues["BUG-11"] = {
+                        "key": "BUG-11",
+                        "fields": {
+                            "summary": "[TASK-001] Build feature",
+                            "issuetype": {"name": "Sub-task", "subtask": True},
+                            "status": {"name": "To Do"},
+                            "description": _copy.deepcopy(template_desc),
+                        },
+                    }
+                    MockJiraHandler.requests_log.clear()
+                    comp_bp = run_cli(
+                        root_bp, "complete-task",
+                        "--key", "BUG-10",
+                        "--task-id", "BUG-11",
+                        "--commit", "bp001",
+                        "--files", "feat.py",
+                        "--test-result", "pytest ok",
+                        "--root-cause", "Should NOT backfill ordinary sub-task in BUG project",
+                    )
+                    self.assertEqual(comp_bp.returncode, 0, comp_bp.stderr)
+                    bp_out = json.loads(comp_bp.stdout)
+                    self.assertNotIn("bug_description_backfill", bp_out)
+                    self.assertEqual(bp_out["bug_fix_warnings"], [])
+                    self.assertEqual([r for r in MockJiraHandler.requests_log if r[0] == "GET" and "fields=description" in r[1]], [])
+                    self.assertEqual([r for r in MockJiraHandler.requests_log if r[0] == "PUT" and r[1] == "/rest/api/3/issue/BUG-11"], [])
+
+                # [I-5b] Multi-Bug status aggregation unit + live CLI verification
+                agg_nc_snf = mod._aggregate_backfill_results([
+                    {"attempted": True, "updated": False, "status": "no_change", "bug_key": "BF-1", "updated_sections": [], "missing_sections": [], "preserved_rich_nodes": 0, "warning": ""},
+                    {"attempted": True, "updated": False, "status": "section_not_found", "bug_key": "BF-2", "updated_sections": [], "missing_sections": ["root_cause"], "preserved_rich_nodes": 0, "warning": "missing"},
+                ])
+                self.assertEqual(agg_nc_snf["status"], "section_not_found")
+                agg_upd_nc = mod._aggregate_backfill_results([
+                    {"attempted": True, "updated": True, "status": "updated", "bug_key": "BF-1", "updated_sections": ["root_cause"], "missing_sections": [], "preserved_rich_nodes": 1, "warning": ""},
+                    {"attempted": True, "updated": False, "status": "no_change", "bug_key": "BF-2", "updated_sections": [], "missing_sections": [], "preserved_rich_nodes": 0, "warning": ""},
+                ])
+                self.assertEqual(agg_upd_nc["status"], "updated")
+                agg_upd_fail = mod._aggregate_backfill_results([
+                    {"attempted": True, "updated": True, "status": "updated", "bug_key": "BF-1", "updated_sections": ["root_cause"], "missing_sections": [], "preserved_rich_nodes": 0, "warning": ""},
+                    {"attempted": True, "updated": False, "status": "update_failed", "bug_key": "BF-2", "updated_sections": [], "missing_sections": [], "preserved_rich_nodes": 0, "warning": "err"},
+                ])
+                self.assertEqual(agg_upd_fail["status"], "update_failed")
+
+                # Live multi-bug complete-task: one no_change + one section_not_found -> aggregated status == "section_not_found"
+                mb_1 = json.loads(run_cli(
+                    root, "create-bug", "--key", "BF-1", "--tc-id", "TC-001", "--ac-id", "AC-001",
+                    "--title", "Multi bug 1", "--severity", "minor",
+                    "--steps", "s", "--expected", "e", "--actual", "a", "--commit", "bf001",
+                ).stdout)["bug_key"]
+                mb_2 = json.loads(run_cli(
+                    root, "create-bug", "--key", "BF-1", "--tc-id", "TC-001", "--ac-id", "AC-001",
+                    "--title", "Multi bug 2", "--severity", "minor",
+                    "--steps", "s", "--expected", "e", "--actual", "a", "--commit", "bf001",
+                ).stdout)["bug_key"]
+                MockJiraHandler.stored_issues[mb_1]["fields"]["description"] = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 問題原因 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Shared cause"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "[ 解決辦法 ]"}]},
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Shared fix"}]},
+                    ],
+                }
+                # mb_2 keeps default create-bug description (no target sections -> section_not_found)
+                comp_mb = run_cli(
+                    root, "complete-task",
+                    "--key", "BF-1",
+                    "--task-id", f"{mb_1},{mb_2}",
+                    "--commit", "mb001",
+                    "--files", "multi.py",
+                    "--test-result", "pytest ok",
+                    "--root-cause", "Shared cause",
+                    "--solution", "Shared fix",
+                )
+                self.assertEqual(comp_mb.returncode, 0, comp_mb.stderr)
+                mb_out = json.loads(comp_mb.stdout)
+                self.assertEqual(mb_out["bug_description_backfill"]["status"], "section_not_found")
+                self.assertEqual(len(mb_out["bug_description_backfill"]["results"]), 2)
+
+                # B11. Skill & Governance doc consistency for Issue #28
                 dev_skill = (SKILLS_DIR / "team-dev" / "SKILL.md").read_text(encoding="utf-8")
                 dev_method = (SKILLS_DIR / "team-dev" / "references" / "dev-method.md").read_text(encoding="utf-8")
                 gov_doc = (SKILLS_DIR / "team-init" / "references" / "common-workflow-governance.md").read_text(encoding="utf-8")
@@ -10153,6 +10460,7 @@ class WorkflowTestSuite(unittest.TestCase):
                 self.assertNotIn("without altering original reporter Descriptions", gov_doc)
         finally:
             MockJiraHandler.simulate_get_error_keys.clear()
+            MockJiraHandler.simulate_get_raw_payload_keys.clear()
             MockJiraHandler.simulate_put_error_keys.clear()
             jira_srv.shutdown()
             jira_srv.server_close()
