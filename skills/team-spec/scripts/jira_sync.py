@@ -24,6 +24,7 @@ Subcommands:
 
 import argparse
 import base64
+import copy
 import datetime
 import getpass
 import hashlib
@@ -3663,10 +3664,23 @@ class JiraClient:
             })
         return out
 
-    def get_issue(self, issue_key: str) -> dict:
+    def get_issue(self, issue_key: str, fields: str = "") -> dict:
         if not self.is_live:
             return {}
-        return self._request("GET", f"/rest/api/3/issue/{urllib.parse.quote(issue_key)}")
+        path = f"/rest/api/3/issue/{urllib.parse.quote(issue_key, safe='')}"
+        if fields:
+            path += f"?fields={urllib.parse.quote(fields, safe=',')}"
+        return self._request("GET", path)
+
+    def update_issue_description(self, issue_key: str, description_adf: dict) -> dict:
+        if not self.is_live:
+            return {"mode": "offline", "issue_key": issue_key, "updated": False}
+        self._request(
+            "PUT",
+            f"/rest/api/3/issue/{urllib.parse.quote(issue_key, safe='')}",
+            {"fields": {"description": description_adf}},
+        )
+        return {"mode": "live", "issue_key": issue_key, "updated": True}
 
     def sync_state_snapshot(self, jira_key: str, story: dict) -> None:
         if not self.is_live:
@@ -4151,6 +4165,836 @@ def _adf_to_plain_text(node) -> str:
             return "".join(_adf_to_plain_text(c) for c in content)
         return "\n".join(filter(None, (_adf_to_plain_text(c) for c in content)))
     return str(node)
+
+
+_ADF_RICH_BLOCK_TYPES = frozenset({
+    "mediaSingle",
+    "mediaGroup",
+    "table",
+    "panel",
+    "codeBlock",
+    "embedCard",
+    "blockquote",
+    "expand",
+    "nestedExpand",
+    "rule",
+    "decisionList",
+    "taskList",
+    "layoutSection",
+    "extension",
+    "bodiedExtension",
+})
+_ADF_RICH_INLINE_TYPES = frozenset({
+    "mediaInline",
+    "media",
+    "inlineCard",
+    "blockCard",
+    "embedCard",
+    "inlineExtension",
+})
+_BUG_SECTION_TARGET_HEADERS = {
+    "問題原因": "root_cause",
+    "问题原因": "root_cause",
+    "root cause": "root_cause",
+    "解決辦法": "solution",
+    "解决办法": "solution",
+    "解決方案": "solution",
+    "解决方案": "solution",
+    "solution": "solution",
+}
+_BUG_KNOWN_BOUNDARY_HEADERS = frozenset({
+    "expected result", "expected results", "expected behavior", "expected behaviour", "expected",
+    "actual result", "actual results", "actual behavior", "actual behaviour", "actual",
+    "steps to reproduce", "reproduction steps", "repro steps", "steps",
+    "environment", "env", "test environment",
+    "attachments", "attachment", "screenshots", "evidence",
+    "description", "summary", "background", "context", "impact", "notes", "remark", "remarks",
+    "references", "reference", "acceptance criteria", "verification", "test result", "test results",
+    "workaround", "qa notes",
+    "預期結果", "预期结果", "期望結果", "期望结果",
+    "實際結果", "实际结果",
+    "重現步驟", "重现步骤", "復現步驟", "复现步骤", "操作步驟", "操作步骤", "再現步驟", "再现步骤",
+    "環境", "环境", "測試環境", "测试环境", "環境資訊", "环境信息",
+    "附件", "附件證據", "附件证据", "截圖", "截图",
+    "問題描述", "问题描述", "現象描述", "现象描述", "影響範圍", "影响范围", "備註", "备注",
+    "驗證結果", "验证结果", "測試結果", "测试结果",
+    "補充說明", "补充说明", "影響版本", "影响版本", "參考資料", "参考资料",
+})
+_BUG_BRACKETED_PLACEHOLDER_TEXTS = frozenset({
+    "tbd",
+    "todo",
+    "n/a",
+    "na",
+    "none",
+    "pending",
+    "placeholder",
+    "待填",
+    "待填寫",
+    "待填写",
+    "待補",
+    "待补",
+    "待補充",
+    "待补充",
+    "待rd填寫",
+    "待rd填写",
+    "由rd填寫",
+    "由rd填写",
+    "由開發填寫",
+    "由开发填写",
+    "由開發人員填寫",
+    "由开发人员填写",
+    "請填寫",
+    "请填写",
+    "rd填寫",
+    "rd填写",
+})
+_BRACKETED_HEADER_RE = re.compile(r"\A[\[\【]\s*[^\]\】\s][^\]\】]{0,79}[\]\】]\s*[:：]?\Z")
+
+
+def _classify_bug_section_header_text(line_text: str) -> str:
+    """Return 'root_cause', 'solution', or '' if line_text is a recognized Bug RD section header."""
+    raw = (line_text or "").strip()
+    if not raw:
+        return ""
+    stripped = re.sub(r"[:：]\s*$", "", raw).strip()
+    if (stripped.startswith("[") and stripped.endswith("]")) or (
+        stripped.startswith("【") and stripped.endswith("】")
+    ):
+        inner = stripped[1:-1].strip()
+        inner = re.sub(r"[:：]\s*$", "", inner).strip()
+    else:
+        inner = stripped
+    norm = re.sub(r"\s+", " ", inner).strip().lower()
+    return _BUG_SECTION_TARGET_HEADERS.get(norm, "")
+
+
+def _is_bug_section_boundary_text(line_text: str) -> bool:
+    """Return True if line_text represents any section header boundary."""
+    raw = (line_text or "").strip()
+    if not raw:
+        return False
+    if _classify_bug_section_header_text(raw):
+        return True
+    if _BRACKETED_HEADER_RE.match(raw):
+        stripped_b = re.sub(r"[:：]\s*$", "", raw).strip()
+        inner_b = re.sub(r"[:：]\s*$", "", stripped_b[1:-1].strip()).strip()
+        inner_compact = re.sub(r"\s+", "", inner_b).lower()
+        if inner_compact in _BUG_BRACKETED_PLACEHOLDER_TEXTS:
+            return False
+        return True
+    stripped = re.sub(r"[:：]\s*$", "", raw).strip()
+    norm = re.sub(r"\s+", " ", stripped).strip().lower()
+    return norm in _BUG_KNOWN_BOUNDARY_HEADERS
+
+
+def _adf_node_has_rich_content(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    ntype = node.get("type")
+    if ntype in _ADF_RICH_BLOCK_TYPES or ntype in _ADF_RICH_INLINE_TYPES:
+        return True
+    for child in node.get("content") or []:
+        if _adf_node_has_rich_content(child):
+            return True
+    return False
+
+
+def _adf_is_rich_block(block) -> bool:
+    if not isinstance(block, dict):
+        return True
+    if block.get("type") in ("paragraph", "bulletList", "orderedList"):
+        return _adf_node_has_rich_content(block)
+    return True
+
+
+def _adf_count_rich_nodes(node) -> int:
+    if not isinstance(node, dict):
+        return 0
+    ntype = node.get("type")
+    if ntype in _ADF_RICH_BLOCK_TYPES or ntype in _ADF_RICH_INLINE_TYPES:
+        return 1
+    total = 0
+    for child in node.get("content") or []:
+        total += _adf_count_rich_nodes(child)
+    return total
+
+
+def _adf_normalize_for_compare(node):
+    if isinstance(node, list):
+        return [_adf_normalize_for_compare(item) for item in node]
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "attrs" and isinstance(v, dict):
+                cleaned_attrs = {ak: _adf_normalize_for_compare(av) for ak, av in v.items() if ak != "localId"}
+                if cleaned_attrs:
+                    out[k] = cleaned_attrs
+            else:
+                out[k] = _adf_normalize_for_compare(v)
+        return out
+    return node
+
+
+def _adf_split_paragraph_lines(para_node: dict) -> list:
+    """Split a paragraph's inline content into logical lines on hardBreak and embedded newlines."""
+    lines = [[]]
+    for inline in para_node.get("content") or []:
+        if not isinstance(inline, dict):
+            continue
+        itype = inline.get("type")
+        if itype == "hardBreak":
+            lines.append([])
+            continue
+        if itype == "text":
+            raw_txt = str(inline.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" in raw_txt:
+                parts = raw_txt.split("\n")
+                for p_idx, part in enumerate(parts):
+                    if p_idx > 0:
+                        lines.append([])
+                    if part:
+                        cloned = copy.deepcopy(inline)
+                        cloned["text"] = part
+                        lines[-1].append(cloned)
+                continue
+            if not raw_txt:
+                continue
+        lines[-1].append(copy.deepcopy(inline))
+    return lines
+
+
+def _adf_inline_line_text(line_nodes: list) -> str:
+    return "".join(_adf_to_plain_text(n) for n in line_nodes)
+
+
+def _adf_line_has_rich_inline(line_nodes: list) -> bool:
+    return any(_adf_node_has_rich_content(n) for n in line_nodes)
+
+
+def _adf_clean_split_attrs(base_attrs):
+    """Strip transient localId from paragraph attrs when splitting into sibling paragraphs."""
+    if not isinstance(base_attrs, dict):
+        return None
+    cleaned = {k: copy.deepcopy(v) for k, v in base_attrs.items() if k != "localId"}
+    return cleaned if cleaned else None
+
+
+def _adf_join_lines_to_paragraph(lines_group: list, base_attrs=None):
+    start = 0
+    end = len(lines_group)
+    while start < end and not lines_group[start]:
+        start += 1
+    while end > start and not lines_group[end - 1]:
+        end -= 1
+    if start >= end:
+        return None
+    content = []
+    for idx, ln in enumerate(lines_group[start:end]):
+        if idx > 0:
+            content.append({"type": "hardBreak"})
+        for node in ln:
+            content.append(copy.deepcopy(node))
+    if not content:
+        return None
+    para = {"type": "paragraph", "content": content}
+    clean_attrs = _adf_clean_split_attrs(base_attrs)
+    if clean_attrs:
+        para["attrs"] = clean_attrs
+    return para
+
+
+def _split_newlines_in_inline_nodes(inlines: list) -> list:
+    out = []
+    for node in inlines or []:
+        if not isinstance(node, dict):
+            continue
+        if node.get("type") == "text":
+            raw_txt = str(node.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+            if not raw_txt:
+                continue
+            if "\n" not in raw_txt:
+                out.append(copy.deepcopy(node))
+                continue
+            parts = raw_txt.split("\n")
+            for p_idx, part in enumerate(parts):
+                if p_idx > 0:
+                    out.append({"type": "hardBreak"})
+                if part:
+                    cloned = copy.deepcopy(node)
+                    cloned["text"] = part
+                    out.append(cloned)
+        else:
+            out.append(copy.deepcopy(node))
+    return out
+
+
+def _flatten_table_block_to_bullet_list(table_block: dict):
+    """Flatten a rendered Markdown table block into a plain-text bulletList so re-runs never treat it as preserved rich media."""
+    items = []
+    for row in table_block.get("content") or []:
+        if not isinstance(row, dict) or row.get("type") != "tableRow":
+            continue
+        cell_texts = []
+        for cell in row.get("content") or []:
+            c_txt = re.sub(r"\s+", " ", _adf_to_plain_text(cell)).strip()
+            if c_txt:
+                cell_texts.append(c_txt)
+        row_line = " | ".join(cell_texts).strip()
+        if row_line:
+            items.append({
+                "type": "listItem",
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": row_line}]}],
+            })
+    return {"type": "bulletList", "content": items} if items else None
+
+
+def _sanitize_rendered_adf_block(block: dict):
+    if not isinstance(block, dict):
+        return None
+    btype = block.get("type")
+    if btype == "heading":
+        inlines = _split_newlines_in_inline_nodes(block.get("content") or [])
+        bolded = []
+        for n in inlines:
+            if n.get("type") == "text":
+                marks = list(n.get("marks") or [])
+                mark_types = [m.get("type") for m in marks if isinstance(m, dict)]
+                if "code" not in mark_types and "strong" not in mark_types:
+                    marks.append({"type": "strong"})
+                    n["marks"] = marks
+            bolded.append(n)
+        return {"type": "paragraph", "content": bolded} if bolded else None
+    if btype == "paragraph":
+        inlines = _split_newlines_in_inline_nodes(block.get("content") or [])
+        return {"type": "paragraph", "content": inlines} if inlines else None
+    if btype in ("bulletList", "orderedList"):
+        items = []
+        for li in block.get("content") or []:
+            if isinstance(li, dict) and li.get("type") == "listItem":
+                li_children = [
+                    c for c in (_sanitize_rendered_adf_block(ch) for ch in (li.get("content") or [])) if c is not None
+                ]
+                if li_children:
+                    items.append({"type": "listItem", "content": li_children})
+        return {"type": btype, "content": items} if items else None
+    if btype == "table":
+        return _flatten_table_block_to_bullet_list(block)
+    # Fail-safe invariant: never emit a rich/non-text block from rendered root_cause/solution text
+    fallback_txt = _adf_to_plain_text(block).strip()
+    if fallback_txt:
+        return {"type": "paragraph", "content": _split_newlines_in_inline_nodes([{"type": "text", "text": fallback_txt}])}
+    return None
+
+
+def _paragraph_has_boundary_line(para_block: dict) -> bool:
+    if not isinstance(para_block, dict) or para_block.get("type") != "paragraph":
+        return False
+    for ln in _adf_split_paragraph_lines(para_block):
+        if _adf_line_has_rich_inline(ln):
+            continue
+        ln_txt = _adf_inline_line_text(ln).strip()
+        if ln_txt and _is_bug_section_boundary_text(ln_txt):
+            return True
+    return False
+
+
+def _render_bug_section_adf_blocks(text: str) -> list:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    raw_doc = JiraClient.text_to_adf(cleaned)
+    blocks = []
+    for b in raw_doc.get("content") or []:
+        sanitized = _sanitize_rendered_adf_block(b)
+        if sanitized is None:
+            continue
+        if _paragraph_has_boundary_line(sanitized):
+            # Wrap boundary-colliding paragraphs in a bulletList item so re-runs never mistake
+            # backfilled content (e.g. "Impact:", "[API Error 500]") for a section boundary header.
+            sanitized = {"type": "bulletList", "content": [{"type": "listItem", "content": [sanitized]}]}
+        blocks.append(sanitized)
+    if not blocks:
+        fb = {"type": "paragraph", "content": [{"type": "text", "text": cleaned}]}
+        if _paragraph_has_boundary_line(fb):
+            fb = {"type": "bulletList", "content": [{"type": "listItem", "content": [fb]}]}
+        blocks.append(fb)
+    return blocks
+
+
+def _backfill_bug_description_adf(
+    description_adf,
+    root_cause: str = "",
+    solution: str = "",
+) -> dict:
+    """Losslessly backfill [ 問題原因 ] and/or [ 解決辦法 ] sections in a Jira Cloud ADF document.
+
+    Preserves all unrelated sections and all rich/non-text nodes (mediaSingle, mediaGroup,
+    table, panel, codeBlock, mediaInline, inlineCard, etc.) verbatim without mutating input.
+    """
+    rc_clean = _clean_optional_text(root_cause)
+    sol_clean = _clean_optional_text(solution)
+    requested_map = {}
+    if rc_clean:
+        requested_map["root_cause"] = rc_clean
+    if sol_clean:
+        requested_map["solution"] = sol_clean
+    requested_keys = list(requested_map.keys())
+
+    if description_adf is None:
+        return {
+            "updated": False,
+            "status": "section_not_found",
+            "description": None,
+            "updated_sections": [],
+            "matched_sections": [],
+            "missing_sections": requested_keys,
+            "preserved_rich_nodes": 0,
+            "reason": "Jira Bug description is empty (None).",
+        }
+    if (
+        not isinstance(description_adf, dict)
+        or description_adf.get("type") != "doc"
+        or not isinstance(description_adf.get("content"), list)
+    ):
+        return {
+            "updated": False,
+            "status": "unsupported_description_format",
+            "description": None,
+            "updated_sections": [],
+            "matched_sections": [],
+            "missing_sections": requested_keys,
+            "preserved_rich_nodes": 0,
+            "reason": "Jira Bug description is not a valid Jira Cloud ADF document (expected dict with type='doc' and list content).",
+        }
+
+    orig_blocks = copy.deepcopy(description_adf["content"])
+    if not requested_keys:
+        rich_total = sum(_adf_count_rich_nodes(b) for b in orig_blocks)
+        return {
+            "updated": False,
+            "status": "no_change",
+            "description": copy.deepcopy(description_adf),
+            "updated_sections": [],
+            "matched_sections": [],
+            "missing_sections": [],
+            "preserved_rich_nodes": rich_total,
+            "reason": "",
+        }
+
+    rendered_by_key = {k: _render_bug_section_adf_blocks(v) for k, v in requested_map.items()}
+
+    # Expand ONLY multi-line paragraphs that contain at least one requested target section header.
+    expanded = []
+    seen_in_expand = set()
+    for block in orig_blocks:
+        if isinstance(block, dict) and block.get("type") == "heading":
+            if not _adf_node_has_rich_content(block):
+                hdr_t = _classify_bug_section_header_text(_adf_to_plain_text(block))
+                if hdr_t in requested_map:
+                    seen_in_expand.add(hdr_t)
+            expanded.append(block)
+            continue
+        if isinstance(block, dict) and block.get("type") == "paragraph":
+            lines = _adf_split_paragraph_lines(block)
+            if len(lines) <= 1:
+                if not _adf_node_has_rich_content(block):
+                    single_t = _classify_bug_section_header_text(_adf_to_plain_text(block))
+                    if single_t in requested_map:
+                        seen_in_expand.add(single_t)
+                expanded.append(block)
+                continue
+            has_req_hdr = any(
+                (not _adf_line_has_rich_inline(ln))
+                and _classify_bug_section_header_text(_adf_inline_line_text(ln)) in requested_map
+                and _classify_bug_section_header_text(_adf_inline_line_text(ln)) not in seen_in_expand
+                for ln in lines
+            )
+            if has_req_hdr:
+                base_attrs = block.get("attrs")
+                clean_split_attrs = _adf_clean_split_attrs(base_attrs)
+                in_req = False
+                pending_verbatim = []
+                for ln in lines:
+                    is_rich_ln = _adf_line_has_rich_inline(ln)
+                    ln_txt = _adf_inline_line_text(ln)
+                    target_k = "" if is_rich_ln else _classify_bug_section_header_text(ln_txt)
+                    is_boundary = (not is_rich_ln) and _is_bug_section_boundary_text(ln_txt)
+                    if target_k in requested_map and target_k not in seen_in_expand:
+                        seen_in_expand.add(target_k)
+                        flushed = _adf_join_lines_to_paragraph(pending_verbatim, base_attrs)
+                        if flushed is not None:
+                            expanded.append(flushed)
+                        pending_verbatim = []
+                        hdr_para = {"type": "paragraph", "content": copy.deepcopy(ln)}
+                        if clean_split_attrs:
+                            hdr_para["attrs"] = copy.deepcopy(clean_split_attrs)
+                        expanded.append(hdr_para)
+                        in_req = True
+                    elif in_req and is_boundary:
+                        in_req = False
+                        pending_verbatim.append(ln)
+                    elif in_req:
+                        if ln:
+                            body_para = {"type": "paragraph", "content": copy.deepcopy(ln)}
+                            if clean_split_attrs:
+                                body_para["attrs"] = copy.deepcopy(clean_split_attrs)
+                            expanded.append(body_para)
+                    else:
+                        pending_verbatim.append(ln)
+                flushed = _adf_join_lines_to_paragraph(pending_verbatim, base_attrs)
+                if flushed is not None:
+                    expanded.append(flushed)
+                continue
+        expanded.append(block)
+
+    def _block_target_header(blk) -> str:
+        if isinstance(blk, dict) and blk.get("type") in ("paragraph", "heading"):
+            if _adf_node_has_rich_content(blk):
+                return ""
+            return _classify_bug_section_header_text(_adf_to_plain_text(blk))
+        return ""
+
+    def _block_is_boundary(blk) -> bool:
+        if not isinstance(blk, dict):
+            return False
+        btype = blk.get("type")
+        if btype in ("heading", "rule"):
+            return True
+        if btype == "paragraph":
+            lines = _adf_split_paragraph_lines(blk)
+            for ln in lines:
+                if _adf_line_has_rich_inline(ln):
+                    return False
+                ln_txt = _adf_inline_line_text(ln).strip()
+                if not ln_txt:
+                    continue
+                return _is_bug_section_boundary_text(ln_txt)
+            return False
+        return False
+
+    def _split_body_block_at_mid_boundary(blk):
+        """If a multi-line body paragraph embeds a boundary header after line 0, split into (body_part, trailing_boundary_para)."""
+        if not isinstance(blk, dict) or blk.get("type") != "paragraph":
+            return None
+        lines = _adf_split_paragraph_lines(blk)
+        if len(lines) <= 1:
+            return None
+        for line_idx in range(1, len(lines)):
+            ln = lines[line_idx]
+            if not _adf_line_has_rich_inline(ln) and _is_bug_section_boundary_text(_adf_inline_line_text(ln)):
+                base_attrs = blk.get("attrs")
+                before_para = _adf_join_lines_to_paragraph(lines[:line_idx], base_attrs)
+                after_para = _adf_join_lines_to_paragraph(lines[line_idx:], base_attrs)
+                return before_para, after_para
+        return None
+
+    matched_sections = []
+    updated_sections = []
+    seen_targets = set()
+    new_content = []
+    preserved_rich_nodes = 0
+    idx = 0
+    total_blocks = len(expanded)
+
+    while idx < total_blocks:
+        blk = expanded[idx]
+        target_key = _block_target_header(blk)
+        if target_key in requested_map and target_key not in seen_targets:
+            seen_targets.add(target_key)
+            matched_sections.append(target_key)
+            end_idx = idx + 1
+            existing_body = []
+            trailing_boundary_block = None
+            while end_idx < total_blocks and not _block_is_boundary(expanded[end_idx]):
+                mid_split = _split_body_block_at_mid_boundary(expanded[end_idx])
+                if mid_split is not None:
+                    before_part, after_part = mid_split
+                    if before_part is not None:
+                        existing_body.append(before_part)
+                    trailing_boundary_block = after_part
+                    end_idx += 1
+                    break
+                existing_body.append(expanded[end_idx])
+                end_idx += 1
+            preserved_rich = [b for b in existing_body if _adf_is_rich_block(b)]
+            preserved_rich_nodes += sum(_adf_count_rich_nodes(b) for b in preserved_rich)
+            desired_body = copy.deepcopy(rendered_by_key[target_key]) + copy.deepcopy(preserved_rich)
+            new_content.append(blk)
+            if _adf_normalize_for_compare(existing_body) != _adf_normalize_for_compare(desired_body):
+                updated_sections.append(target_key)
+                new_content.extend(desired_body)
+            else:
+                new_content.extend(existing_body)
+            if trailing_boundary_block is not None:
+                preserved_rich_nodes += _adf_count_rich_nodes(trailing_boundary_block)
+                new_content.append(trailing_boundary_block)
+            idx = end_idx
+        else:
+            preserved_rich_nodes += _adf_count_rich_nodes(blk)
+            new_content.append(blk)
+            idx += 1
+
+    missing_sections = [k for k in requested_keys if k not in seen_targets]
+    if not matched_sections:
+        return {
+            "updated": False,
+            "status": "section_not_found",
+            "description": copy.deepcopy(description_adf),
+            "updated_sections": [],
+            "matched_sections": [],
+            "missing_sections": missing_sections,
+            "preserved_rich_nodes": preserved_rich_nodes,
+            "reason": f"Target section(s) not found in Jira Bug description: {', '.join(missing_sections)}.",
+        }
+    if updated_sections:
+        out_doc = copy.deepcopy(description_adf)
+        out_doc["content"] = new_content
+        status = "partial_updated" if missing_sections else "updated"
+        return {
+            "updated": True,
+            "status": status,
+            "description": out_doc,
+            "updated_sections": updated_sections,
+            "matched_sections": matched_sections,
+            "missing_sections": missing_sections,
+            "preserved_rich_nodes": preserved_rich_nodes,
+            "reason": f"Missing section(s): {', '.join(missing_sections)}." if missing_sections else "",
+        }
+    status = "partial_updated" if missing_sections else "no_change"
+    return {
+        "updated": False,
+        "status": status,
+        "description": copy.deepcopy(description_adf),
+        "updated_sections": [],
+        "matched_sections": matched_sections,
+        "missing_sections": missing_sections,
+        "preserved_rich_nodes": preserved_rich_nodes,
+        "reason": f"Missing section(s): {', '.join(missing_sections)}." if missing_sections else "",
+    }
+
+
+def _sanitize_jira_error_summary(exc: Exception) -> str:
+    msg = str(exc or "")
+    m_http = re.search(r"HTTP\s+(\d{3})", msg)
+    if m_http:
+        return f"HTTP {m_http.group(1)}"
+    if "connection error" in msg.lower() or "timed out" in msg.lower():
+        return "connection error"
+    return "Jira API error"
+
+
+def _format_backfill_warning(
+    status: str,
+    bug_key: str,
+    updated_sections: list,
+    missing_sections: list,
+    zh: bool,
+    err_summary: str = "",
+) -> str:
+    labels = (
+        {"root_cause": "[ 問題原因 ]", "solution": "[ 解決辦法 ]"}
+        if zh
+        else {"root_cause": "[ Root Cause ]", "solution": "[ Solution ]"}
+    )
+    upd_str = " / ".join(labels.get(s, s) for s in updated_sections)
+    miss_str = " / ".join(labels.get(s, s) for s in missing_sections)
+    if status == "section_not_found":
+        if zh:
+            return f"未在 Jira Bug ({bug_key}) Description 中找到 {miss_str} 區塊，原 Description 未修改（根因與解決辦法仍已寫入完成留言與本地 active JSON）。"
+        return f"Could not find {miss_str} section(s) in Jira Bug ({bug_key}) Description; original Description was left untouched (root cause / solution were still recorded in the completion comment and local active JSON)."
+    if status == "partial_updated":
+        if zh:
+            if upd_str:
+                return f"已部分回填 Jira Bug ({bug_key}) Description（已更新：{upd_str}；未找到區塊：{miss_str}）。"
+            return f"Jira Bug ({bug_key}) Description 僅包含部分目標區塊（未找到區塊：{miss_str}），其餘內容保持不變。"
+        if upd_str:
+            return f"Partially backfilled Jira Bug ({bug_key}) Description (updated: {upd_str}; missing section(s): {miss_str})."
+        return f"Only partial target sections exist in Jira Bug ({bug_key}) Description (missing section(s): {miss_str}); existing content was preserved."
+    if status == "unsupported_description_format":
+        if zh:
+            return f"Jira Bug ({bug_key}) Description 非支援的 Jira Cloud ADF 格式，為避免破壞原內容未執行回填。"
+        return f"Jira Bug ({bug_key}) Description is not a supported Jira Cloud ADF document; skipped backfill to avoid clobbering existing content."
+    if status == "update_failed":
+        detail = err_summary or "Jira API error"
+        if zh:
+            return f"回填 Jira Bug ({bug_key}) Description 失敗（{detail}）；完成留言與狀態轉換已正常執行。"
+        return f"Failed to backfill Jira Bug ({bug_key}) Description ({detail}); completion comment and status transition were still applied."
+    return ""
+
+
+_BACKFILL_STATUS_PRIORITY = (
+    "update_failed",
+    "unsupported_description_format",
+    "section_not_found",
+    "partial_updated",
+    "skipped_no_jira_key",
+    "skipped_offline",
+    "no_change",
+)
+
+
+def _aggregate_backfill_results(backfill_results: list) -> dict:
+    """Aggregate multiple Bug Description backfill results without masking failures or missing sections."""
+    agg_updated = any(r.get("updated") for r in backfill_results)
+    agg_attempted = any(r.get("attempted") for r in backfill_results)
+    agg_statuses = [r.get("status") for r in backfill_results]
+    if all(s in ("updated", "no_change") for s in agg_statuses):
+        agg_status = "updated" if any(s == "updated" for s in agg_statuses) else "no_change"
+    else:
+        agg_status = agg_statuses[0]
+        for candidate in _BACKFILL_STATUS_PRIORITY:
+            if candidate in agg_statuses:
+                agg_status = candidate
+                break
+    return {
+        "attempted": agg_attempted,
+        "updated": agg_updated,
+        "status": agg_status,
+        "bug_key": ",".join(r.get("bug_key") or "" for r in backfill_results if r.get("bug_key")),
+        "updated_sections": sorted({s for r in backfill_results for s in (r.get("updated_sections") or [])}),
+        "missing_sections": sorted({s for r in backfill_results for s in (r.get("missing_sections") or [])}),
+        "preserved_rich_nodes": sum(int(r.get("preserved_rich_nodes") or 0) for r in backfill_results),
+        "warning": " ".join(r.get("warning") for r in backfill_results if r.get("warning")),
+        "results": backfill_results,
+    }
+
+
+def _execute_bug_description_backfill_impl(
+    client: JiraClient,
+    raw_key: str,
+    root_cause: str,
+    solution: str,
+    zh: bool,
+) -> dict:
+    requested_keys = [
+        k for k, v in (("root_cause", _clean_optional_text(root_cause)), ("solution", _clean_optional_text(solution))) if v
+    ]
+    if not client.is_live:
+        return {
+            "attempted": False,
+            "updated": False,
+            "status": "skipped_offline",
+            "bug_key": raw_key,
+            "updated_sections": [],
+            "missing_sections": [],
+            "preserved_rich_nodes": 0,
+            "warning": "",
+        }
+    if not raw_key:
+        return {
+            "attempted": False,
+            "updated": False,
+            "status": "skipped_no_jira_key",
+            "bug_key": "",
+            "updated_sections": [],
+            "missing_sections": [],
+            "preserved_rich_nodes": 0,
+            "warning": "",
+        }
+    try:
+        clean_key = validate_jira_key(raw_key)
+    except ValueError:
+        return {
+            "attempted": False,
+            "updated": False,
+            "status": "skipped_no_jira_key",
+            "bug_key": raw_key,
+            "updated_sections": [],
+            "missing_sections": [],
+            "preserved_rich_nodes": 0,
+            "warning": "",
+        }
+
+    try:
+        remote_issue = client.get_issue(clean_key, fields="description")
+    except Exception as exc:
+        err_summary = _sanitize_jira_error_summary(exc)
+        warn = _format_backfill_warning("update_failed", clean_key, [], requested_keys, zh, err_summary=err_summary)
+        return {
+            "attempted": True,
+            "updated": False,
+            "status": "update_failed",
+            "bug_key": clean_key,
+            "updated_sections": [],
+            "missing_sections": requested_keys,
+            "preserved_rich_nodes": 0,
+            "warning": warn,
+        }
+
+    if not isinstance(remote_issue, dict) or not isinstance(remote_issue.get("fields"), dict):
+        warn = _format_backfill_warning("unsupported_description_format", clean_key, [], requested_keys, zh)
+        return {
+            "attempted": True,
+            "updated": False,
+            "status": "unsupported_description_format",
+            "bug_key": clean_key,
+            "updated_sections": [],
+            "missing_sections": requested_keys,
+            "preserved_rich_nodes": 0,
+            "warning": warn,
+        }
+
+    desc_adf = remote_issue["fields"].get("description")
+    bf = _backfill_bug_description_adf(desc_adf, root_cause=root_cause, solution=solution)
+    bf_status = bf["status"]
+    bf_updated = bool(bf["updated"])
+    bf_updated_sections = list(bf.get("updated_sections") or [])
+    bf_missing_sections = list(bf.get("missing_sections") or [])
+    bf_preserved = int(bf.get("preserved_rich_nodes") or 0)
+
+    if bf_updated and bf.get("description") is not None:
+        try:
+            client.update_issue_description(clean_key, bf["description"])
+        except Exception as exc:
+            err_summary = _sanitize_jira_error_summary(exc)
+            warn = _format_backfill_warning("update_failed", clean_key, [], bf_missing_sections, zh, err_summary=err_summary)
+            return {
+                "attempted": True,
+                "updated": False,
+                "status": "update_failed",
+                "bug_key": clean_key,
+                "updated_sections": [],
+                "missing_sections": bf_missing_sections,
+                "preserved_rich_nodes": bf_preserved,
+                "warning": warn,
+            }
+
+    warn = _format_backfill_warning(bf_status, clean_key, bf_updated_sections, bf_missing_sections, zh)
+    return {
+        "attempted": True,
+        "updated": bf_updated,
+        "status": bf_status,
+        "bug_key": clean_key,
+        "updated_sections": bf_updated_sections,
+        "missing_sections": bf_missing_sections,
+        "preserved_rich_nodes": bf_preserved,
+        "warning": warn,
+    }
+
+
+def _execute_bug_description_backfill(
+    client: JiraClient,
+    bug_key: str,
+    root_cause: str,
+    solution: str,
+    zh: bool,
+) -> dict:
+    raw_key = _clean_optional_text(bug_key)
+    try:
+        return _execute_bug_description_backfill_impl(client, raw_key, root_cause, solution, zh)
+    except Exception as exc:
+        err_summary = _sanitize_jira_error_summary(exc)
+        warn = _format_backfill_warning("update_failed", raw_key or "UNKNOWN", [], [], zh, err_summary=err_summary)
+        return {
+            "attempted": True,
+            "updated": False,
+            "status": "update_failed",
+            "bug_key": raw_key,
+            "updated_sections": [],
+            "missing_sections": [],
+            "preserved_rich_nodes": 0,
+            "warning": warn,
+        }
 
 
 def _extract_state_snapshot_from_text(text: str):
@@ -9447,6 +10291,8 @@ def cmd_complete_task(args) -> int:
     done_status = config.get("status_mapping", {}).get("done", "Done")
     completed_ids = []
     primary_kind = resolved_targets[0][2]
+    backfill_results = []
+    backfilled_keys = set()
 
     for target_id, matched_item, item_kind in resolved_targets:
         if item_kind == "task":
@@ -9473,6 +10319,33 @@ def cmd_complete_task(args) -> int:
         elif "solution" in matched_item and matched_item["solution"] is None:
             matched_item["solution"] = ""
         completed_ids.append(target_id)
+
+        bf_bug_key = None
+        if item_kind == "bug":
+            bf_bug_key = _clean_optional_text(matched_item.get("bug_key") or matched_item.get("jira_key"))
+        elif story.get("issue_kind") == "standalone_bug":
+            bf_bug_key = _clean_optional_text(story.get("jira_key") or jira_key)
+        elif item_kind == "task" and (
+            str(matched_item.get("id") or "").strip().upper().startswith("BUG-")
+            or bool(_clean_optional_text(matched_item.get("bug_key")))
+        ):
+            bf_bug_key = _clean_optional_text(
+                matched_item.get("bug_key") or matched_item.get("jira_key") or matched_item.get("jira_subtask_key")
+            )
+
+        if bf_bug_key is not None and (root_cause or solution):
+            dedupe_k = bf_bug_key.upper() if bf_bug_key else f"__NOKEY__:{target_id}"
+            if dedupe_k not in backfilled_keys:
+                backfilled_keys.add(dedupe_k)
+                backfill_results.append(
+                    _execute_bug_description_backfill(
+                        client=client,
+                        bug_key=bf_bug_key,
+                        root_cause=root_cause,
+                        solution=solution,
+                        zh=zh,
+                    )
+                )
 
         jira_issue_key = (
             matched_item.get("jira_subtask_key")
@@ -9550,9 +10423,15 @@ def cmd_complete_task(args) -> int:
 
     is_bug_fix = (story.get("issue_kind") == "standalone_bug") or any(
         ik == "bug"
-        or str(tid).strip().upper().startswith("BUG-")
-        or "-BUG-" in str(tid).strip().upper()
-        for tid, _, ik in resolved_targets
+        or (
+            ik == "task"
+            and (
+                str(m_item.get("id") or "").strip().upper().startswith("BUG-")
+                or "-BUG-" in str(m_item.get("id") or "").strip().upper()
+                or bool(_clean_optional_text(m_item.get("bug_key")))
+            )
+        )
+        for _, m_item, ik in resolved_targets
     )
     bug_fix_warnings = []
     if is_bug_fix:
@@ -9570,6 +10449,10 @@ def cmd_complete_task(args) -> int:
             bug_fix_warnings.append(
                 "Completing a Bug fix without --solution. Pass --solution '<fix strategy>' so Review, QA, and Release can trace how the defect was fixed."
             )
+    for bf_res in backfill_results:
+        bf_warn = _clean_optional_text(bf_res.get("warning"))
+        if bf_warn and bf_warn not in bug_fix_warnings:
+            bug_fix_warnings.append(bf_warn)
 
     review = story.get("review")
     if isinstance(review, dict) and review.get("status") == "changes-requested":
@@ -9635,6 +10518,10 @@ def cmd_complete_task(args) -> int:
         "ready_for_review": ready_for_review,
         "active_file": str(saved_path.relative_to(repo_root)),
     }
+    if len(backfill_results) == 1:
+        out["bug_description_backfill"] = backfill_results[0]
+    elif len(backfill_results) > 1:
+        out["bug_description_backfill"] = _aggregate_backfill_results(backfill_results)
     if ready_for_review:
         _, next_rev_person, _ = resolve_effective_reviewer(config, story)
         dev_actor = resolve_acting_person(config, "developer", client=client, story=story)
